@@ -91,14 +91,10 @@ export class Store {
     }
     this.loadCheckpointAndReplay();
     this.openJournal();
-    // An export interrupted by SIGKILL must be resumable: mark it paused; the
-    // client (or demo) resumes it explicitly via POST /backups/{id}/export.
-    for (const b of this.backups.values()) {
-      if (b.state === "exporting") {
-        b.stopRequested = false;
-        this.append({ lsn: 0, type: "backup_state", backupId: b.backupId, state: "paused" });
-      }
-    }
+    // Exports run in standalone processes. A backup left in "exporting" means
+    // its gateway (or exporter) was killed mid-copy; BackupManager.reconcile()
+    // fences the orphaned exporter and either finalizes a published completion
+    // marker or flips the job back to "paused" for an explicit resume.
     this.sweepOrphanChunks();
   }
 

@@ -153,6 +153,12 @@ export function createServer(store: Store, backups: BackupManager): http.Server 
         store.checkpoint();
         return sendJson(res, 200, { lsn: store.lsn });
       }
+      if (method === "POST" && segs[1] === "kill-exporter" && segs.length === 3) {
+        // Fault-injection hook: SIGKILL the standalone export process group
+        // (flock wrapper + exporter) without touching the gateway.
+        backups.killExportGroup(segs[2]);
+        return sendJson(res, 200, { backupId: segs[2], killed: true });
+      }
     }
 
     throw new HttpError(404, "not_found", `${method} ${url.pathname}`);
@@ -227,11 +233,22 @@ if (require.main === module) {
   const store = new Store(dataDir);
   store.open();
   const backups = new BackupManager(store);
+  backups.reconcile(); // fence orphaned exporters; finalize any published marker
   const server = createServer(store, backups);
+  server.on("error", (err) => {
+    // A failed listen (e.g. port in use) must not leave a half-open store:
+    // another gateway may own this data dir, and our boot sweep must not run
+    // against its chunks.
+    backups.shutdown();
+    store.close();
+    console.error(`[gateway] failed to listen on :${port}: ${err.message}`);
+    process.exit(1);
+  });
   server.listen(port, () => {
     console.log(`[gateway] listening on :${port}  data=${dataDir}  lsn=${store.lsn}`);
   });
   const shutdown = () => {
+    backups.shutdown(); // stop supervised exporter processes; progress + pins persist
     server.close();
     store.close();
     process.exit(0);

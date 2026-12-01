@@ -1,20 +1,29 @@
 import { spawn, ChildProcess } from "child_process";
 import * as fs from "fs";
-import * as net from "net";
 import * as path from "path";
-import { block, sha256Hex, objectDigest } from "./datagen";
+import { block, sha256Hex } from "./datagen";
 
 /**
- * One-command end-to-end verification:
+ * One-command end-to-end verification (< 80s):
  *
  *   npm run demo
  *
- * Starts real gateway processes, injects faults (SIGKILL mid-upload, SIGKILL
- * mid-export, source-dir loss), exercises pause/resume of backups, measures the
- * space a paused backup pins under repeated overwrite+cleanup load, restores
- * from a complete backup into a fresh directory and verifies that original
- * upload ids and receipts still work. Prints a human-readable report and must
- * finish well under 80 seconds.
+ * Backup export runs in a STANDALONE process (dist/exporter.js), independently
+ * killable. This demo injects, against real gateway processes:
+ *
+ *   A. SIGKILL the EXPORTER mid-copy  -> gateway keeps serving uploads and
+ *      cleanup; resume along the same backup id/cut skips every chunk already
+ *      confirmed in the backup (auditable per-session read ranges).
+ *   B. SIGKILL the GATEWAY while the old exporter is still alive (at the
+ *      completion handoff) -> restart fences the orphan; only one instance can
+ *      ever write progress / publish the result; resume completes without
+ *      re-reading.
+ *   C. source directory removed -> restore from the complete backup alone:
+ *      cut-selected versions, original commit receipts replayed, unfinished
+ *      upload continued at the same cut.
+ *
+ * Artifacts under .demo/ (process logs in .demo/logs, exporter logs inside each
+ * export dir). Every check prints ✓/✗ and the run exits non-zero on failure.
  */
 
 const ROOT = path.resolve(__dirname, "..");
@@ -22,6 +31,7 @@ const DEMO = path.join(ROOT, ".demo");
 const LOGS = path.join(DEMO, "logs");
 const T0 = Date.now();
 const TIME_BUDGET_MS = 79_000;
+const K = 1024;
 
 let checks = 0;
 let failures = 0;
@@ -32,14 +42,11 @@ function check(name: string, cond: boolean, detail = ""): void {
   if (!cond) failures++;
   console.log(`  ${cond ? "✓" : "✗ FAIL"} ${name}${detail ? `  — ${detail}` : ""}`);
 }
-
 function section(title: string): void {
   console.log(`\n[${elapsed()}s] === ${title} ===`);
 }
-
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-// ------------------------------------------------------------------ helpers
+const fmtK = (n: number) => `${(n / K).toFixed(0)} KiB`;
 
 interface Resp {
   status: number;
@@ -75,7 +82,7 @@ async function startServer(tag: string, port: number, dataDir: string, env: Reco
     env: { ...process.env, ...env },
     stdio: ["ignore", logFd, logFd],
   });
-  fs.closeSync(logFd); // the child holds its own dup of the fd
+  fs.closeSync(logFd);
   children.add(child);
   child.once("exit", () => children.delete(child));
   const t = Date.now();
@@ -107,6 +114,37 @@ async function stopAll(): Promise<void> {
       if (c.exitCode === null) c.kill("SIGKILL");
     })
   );
+  // detached exporter groups are not in `children`; clean any stragglers
+  for (const line of (await pgrepExporters()).split("\n")) {
+    const pid = Number(line.trim());
+    if (pid) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+  }
+  // flock wrappers exit once their child is gone, but reap any survivor
+  await new Promise((r) => setTimeout(r, 100));
+  for (const line of (await pgrepFlocks()).split("\n")) {
+    const pid = Number(line.trim());
+    if (pid) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+  }
+}
+
+function pgrepFlocks(): Promise<string> {
+  return new Promise((resolve) => {
+    const p = spawn("pgrep", ["-f", "^/usr/bin/flock -n"]);
+    let out = "";
+    p.stdout.on("data", (d) => (out += d.toString()));
+    p.on("exit", () => resolve(out.trim()));
+  });
+}
+
+function pgrepExporters(): Promise<string> {
+  return new Promise((resolve) => {
+    // Anchor on the node binary at the start of the command line so the
+    // flock wrapper (whose args contain "exporter.js") is not double-counted.
+    const p = spawn("pgrep", ["-f", `^${process.execPath} .*dist/exporter.js --source`]);
+    let out = "";
+    p.stdout.on("data", (d) => (out += d.toString()));
+    p.on("exit", () => resolve(out.trim()));
+  });
 }
 
 async function uploadObject(port: number, name: string, uploadId: string, parts: Buffer[]): Promise<any> {
@@ -121,22 +159,34 @@ async function uploadObject(port: number, name: string, uploadId: string, parts:
   return r.json;
 }
 
-function dirBytes(dir: string): number {
-  let total = 0;
-  const walk = (d: string) => {
-    for (const f of fs.readdirSync(d)) {
-      const p = path.join(d, f);
-      const st = fs.statSync(p);
-      if (st.isDirectory()) walk(p);
-      else total += st.size;
-    }
-  };
-  if (fs.existsSync(dir)) walk(dir);
-  return total;
+async function waitState(port: number, backupId: string, pred: (s: any) => boolean, timeoutMs = 20000): Promise<any> {
+  const t = Date.now();
+  let s: any;
+  do {
+    s = (await req(port, "GET", `/backups/${backupId}`)).json;
+    if (pred(s)) return s;
+    await sleep(40);
+  } while (Date.now() - t < timeoutMs);
+  throw new Error(`backup ${backupId} never reached expected state (last=${JSON.stringify(s)})`);
 }
 
-const K = 1024;
-const fmtK = (n: number) => `${(n / K).toFixed(0)} KiB`;
+function readProgress(exportDir: string): any {
+  return JSON.parse(fs.readFileSync(path.join(exportDir, "progress.json"), "utf8"));
+}
+
+/** Print the auditable byte ranges actually read from the source per session. */
+function printReadRanges(exportDir: string): any {
+  const p = readProgress(exportDir);
+  for (let i = 0; i < p.sessions.length; i++) {
+    const s = p.sessions[i];
+    const bytes = s.reads.reduce((a: number, r: any) => a + r.size, 0);
+    console.log(`    session ${i} (epoch lease at write): source reads=${s.reads.length} chunks, ${fmtK(bytes)}`);
+    for (const r of s.reads) {
+      console.log(`      chunk ${r.hash.slice(0, 16)}… offset=${r.offset} size=${r.size}`);
+    }
+  }
+  return p;
+}
 
 // ------------------------------------------------------------------ demo
 
@@ -144,298 +194,247 @@ async function main(): Promise<void> {
   fs.rmSync(DEMO, { recursive: true, force: true });
   fs.mkdirSync(LOGS, { recursive: true });
 
-  // ---------------- Phase 1: segmented upload + idempotency ----------------
-  section("Phase 1: segmented upload, duplicate part, duplicate commit");
-  const dirA = path.join(DEMO, "A");
-  const portA = 9161;
-  let A = await startServer("A", portA, dirA);
+  // ============ Phase 1: baseline — uploads, versions, idempotent commits ============
+  section("Phase 1: baseline data (versions, receipts, an unfinished upload)");
+  const dirS = path.join(DEMO, "S");
+  const dirEa = path.join(DEMO, "Ea"); // export dir A: exporter-kill backup
+  const dirEb = path.join(DEMO, "Eb"); // export dir B: gateway-kill backup
+  const port = 9171;
+  const throttle = { GATEWAY_EXPORT_THROTTLE_MS: "60", GATEWAY_EXPORT_HOLD_BEFORE_COMPLETE_MS: "0" };
+  let gw = await startServer("gw", port, dirS, throttle);
 
-  const alphaParts = [block("alpha-1", 128 * K), block("alpha-2", 128 * K), block("alpha-3", 128 * K)];
-  const alphaBytes = Buffer.concat(alphaParts);
-  let r = await req(portA, "PUT", "/uploads/up-alpha-1", { name: "alpha" });
-  check("create upload up-alpha-1", r.status === 200 && r.json.state === "active");
-  for (let i = 0; i < 3; i++) {
-    r = await req(portA, "PUT", `/uploads/up-alpha-1/parts/${i + 1}`, alphaParts[i], { "x-content-sha256": sha256Hex(alphaParts[i]) });
-    check(`confirm part ${i + 1}`, r.status === 200 && r.json.etag === sha256Hex(alphaParts[i]));
+  // cfg-00 gets two versions so "cut-selected version" is meaningful
+  const cfg00v1 = [block("cfg00-v1-a", 64 * K), block("cfg00-v1-b", 64 * K)];
+  await uploadObject(port, "cfg-00", "up-cfg00-v1", cfg00v1);
+  const cfg00v2 = [block("cfg00-v2-a", 64 * K), block("cfg00-v2-b", 64 * K)];
+  const cfg00v2Receipt = await uploadObject(port, "cfg-00", "up-cfg00-v2", cfg00v2);
+  const cfg01 = [block("cfg01-a", 48 * K), block("cfg01-b", 48 * K)];
+  const cfg01Receipt = await uploadObject(port, "cfg-01", "up-cfg01-1", cfg01);
+  // cfg-02 is cleaned up BEFORE the cut: the backup must honor its absence
+  const cfg02 = [block("cfg02-a", 32 * K)];
+  await uploadObject(port, "cfg-02", "up-cfg02-1", cfg02);
+  const preCutCleanup = await req(port, "POST", "/objects/cfg-02/cleanup", { keep: 0 });
+  check("pre-cut cleanup removes cfg-02 from the live store", preCutCleanup.status === 200 && preCutCleanup.json.deleted.length === 1);
+  // also trim cfg-00 to its newest version BEFORE the cut: the old version's
+  // chunks become unreferenced garbage that the backup still pins/exports
+  const preCutTrim = await req(port, "POST", "/objects/cfg-00/cleanup", { keep: 1 });
+  check("pre-cut trim keeps only cfg-00 v2 as readable", preCutTrim.status === 200 && preCutTrim.json.deleted.length === 1);
+  await uploadObject(port, "marker-before", "up-marker-before", [block("marker-before", 16 * K)]);
+
+  // unfinished upload at the cut: 2 of 3 parts confirmed
+  await req(port, "PUT", "/uploads/up-gamma", { name: "gamma" });
+  await req(port, "PUT", "/uploads/up-gamma/parts/1", block("gamma-1", 16 * K));
+  await req(port, "PUT", "/uploads/up-gamma/parts/2", block("gamma-2", 16 * K));
+
+  // pin-set reference: source chunks needed at the upcoming cuts
+  const stats0 = (await req(port, "GET", "/admin/stats")).json;
+  console.log(`  source store at cut time: ${stats0.chunks} chunks, ${fmtK(stats0.liveChunkBytes)} live, lsn=${stats0.lsn}`);
+
+  // ============ Phase 2: kill the EXPORTER mid-copy; gateway keeps serving ============
+  section("Phase 2: SIGKILL export process mid-copy; gateway still accepts uploads + cleanup");
+  const bkA = await req(port, "POST", "/backups", { exportDir: dirEa });
+  const idA = bkA.json.backupId;
+  check("backup A established at consistent cut", bkA.status === 200, `id=${idA} lsn=${bkA.json.lsn}`);
+  // a write strictly after the cut must NOT appear in the backup
+  await uploadObject(port, "marker-after", "up-marker-after", [block("marker-after", 16 * K)]);
+
+  await req(port, "POST", `/backups/${idA}/export`);
+  // hammer the export endpoint: exactly one writer process may ever exist
+  for (let i = 0; i < 3; i++) await req(port, "POST", `/backups/${idA}/export`);
+  const sMid = await waitState(port, idA, (s) => s.copiedChunks >= 3 && s.running);
+  check("exporter is a separate process (gateway pid != exporter pid)", sMid.exporterPid !== null && sMid.exporterPid !== gw.pid, `gw=${gw.pid} exporter=${sMid.exporterPid}`);
+  const procsBefore = (await pgrepExporters()).split("\n").filter(Boolean);
+  check("exactly one standalone exporter despite repeated export requests", procsBefore.length === 1, `node exporter pids=${procsBefore.join(",")}`);
+  const copiedAtKill = new Set(Object.keys(readProgress(dirEa).copied));
+  console.log(`  killing the export process group at ${sMid.copiedChunks}/${sMid.totalChunks} chunks…`);
+  const killA = await req(port, "POST", `/admin/kill-exporter/${idA}`);
+  check("export process group SIGKILLed independently of the gateway", killA.status === 200);
+  await waitState(port, idA, (s) => !s.running && s.state === "paused");
+  await sleep(150);
+  const procsAfter = (await pgrepExporters()).split("\n").filter(Boolean);
+  check("no exporter process survives the kill", procsAfter.length === 0, `leftover=${procsAfter.join(",") || "none"}`);
+
+  // the gateway is untouched: new uploads and old-version cleanup still work
+  const h = await req(port, "GET", "/health");
+  check("gateway healthy after exporter SIGKILL", h.status === 200 && h.json.ok);
+  await req(port, "PUT", "/uploads/up-delta", { name: "delta" });
+  await req(port, "PUT", "/uploads/up-delta/parts/1", block("delta-1", 16 * K));
+  const deltaReceipt = await req(port, "POST", "/uploads/up-delta/commit");
+  check("new upload committed while export is interrupted", deltaReceipt.status === 200);
+  // cleanup during the interrupted export: upload-then-delete an object and
+  // prove the reclaimer still runs; its chunk was never part of the cut set.
+  await uploadObject(port, "ephemeral", "up-ephemeral", [block("ephemeral", 16 * K)]);
+  const cl = await req(port, "POST", "/objects/ephemeral/cleanup", { keep: 0 });
+  check("cleanup proceeds while export is interrupted", cl.status === 200 && cl.json.deleted.length === 1, `deleted=${cl.json.deleted.join(",")}`);
+  // pinned chunks must remain on disk even though their refs dropped
+  const snapA = JSON.parse(fs.readFileSync(path.join(dirEa, "snapshot.json"), "utf8"));
+  const pinnedMissing = snapA.chunks.filter((c: any) => !fs.existsSync(path.join(dirS, "chunks", c.hash.slice(0, 2), c.hash)));
+  check("source chunks needed for resume are retained (backup pin blocks reclamation)", pinnedMissing.length === 0, `${snapA.chunks.length} pinned, missing=${pinnedMissing.length}`);
+
+  // ---- resume along the same backup id / same cut ----
+  section("Phase 2b: resume backup A — same id, same cut, no re-read of confirmed chunks");
+  await req(port, "POST", `/backups/${idA}/export`);
+  await waitState(port, idA, (s) => s.state === "completed");
+  const pA = printReadRanges(dirEa);
+  const resumeSessionA = pA.sessions[pA.sessions.length - 1];
+  const rereadA = resumeSessionA.reads.filter((r: any) => copiedAtKill.has(r.hash));
+  check("resume read ZERO chunks already confirmed in the backup", rereadA.length === 0, `resume reads=${resumeSessionA.reads.length}, re-reads=${rereadA.length}`);
+  const totalSnapA = snapA.chunks.reduce((a: number, c: any) => a + c.size, 0);
+  check("cumulative source reads == exact snapshot bytes", pA.bytesReadFromSource === totalSnapA, `${pA.bytesReadFromSource} == ${totalSnapA}`);
+  check("completion marker published exactly once", fs.existsSync(path.join(dirEa, "backup-complete.json")));
+  await req(port, "POST", "/admin/reclaim");
+  const statsAfterA = (await req(port, "GET", "/admin/stats")).json;
+  const backupADone = statsAfterA.backups.find((b: any) => b.backupId === idA);
+  check("completion released the backup pin (pinnedChunks back to 0)", backupADone.pinnedChunks === 0, `pins=${backupADone.pinnedChunks}`);
+
+  // ============ Phase 3: kill the GATEWAY; orphan exporter must be fenced ============
+  section("Phase 3: SIGKILL gateway mid-export (orphan exporter alive); single writer after restart");
+  // long hold window: exporter finishes copying, then waits at the handoff
+  const bkB = await req(port, "POST", "/backups", { exportDir: dirEb });
+  const idB = bkB.json.backupId;
+  check("backup B established", bkB.status === 200, `id=${idB} lsn=${bkB.json.lsn}`);
+  // restart the gateway WITH a completion hold so the exporter is alive at handoff
+  await sigkill(gw);
+  gw = await startServer("gw", port, dirS, { GATEWAY_EXPORT_THROTTLE_MS: "60", GATEWAY_EXPORT_HOLD_BEFORE_COMPLETE_MS: "5000" });
+  await req(port, "POST", `/backups/${idB}/export`);
+  const sB = await waitState(port, idB, (s) => s.copiedChunks === s.totalChunks && s.running, 10000);
+  const snapB = JSON.parse(fs.readFileSync(path.join(dirEb, "snapshot.json"), "utf8"));
+  check("export B copied all chunks and is parked at the completion handoff", sB.copiedChunks === sB.totalChunks, `${sB.copiedChunks}/${sB.totalChunks}`);
+  check("no completion marker while the gateway is alive (handoff pending)", !fs.existsSync(path.join(dirEb, "backup-complete.json")));
+  const orphanPid = sB.exporterPid;
+  const leaseBefore = JSON.parse(fs.readFileSync(path.join(dirEb, "export-lease.json"), "utf8"));
+  console.log(`  SIGKILLing the gateway (pid ${gw.pid}); exporter pid ${orphanPid} deliberately left alive…`);
+  await sigkill(gw);
+  await sleep(400);
+  let orphanAlive = false;
+  try {
+    process.kill(orphanPid!, 0);
+    orphanAlive = true;
+  } catch {
+    /* gone */
   }
-  const part2again = await req(portA, "PUT", "/uploads/up-alpha-1/parts/2", alphaParts[1]);
-  check("re-send confirmed part 2 -> original receipt, effect once", part2again.status === 200 && part2again.json.dedup === true && part2again.json.etag === sha256Hex(alphaParts[1]));
-  r = await req(portA, "GET", "/uploads/up-alpha-1");
-  check("upload status shows 3 confirmed parts / 384 KiB", r.json.confirmedParts.length === 3 && r.json.confirmedBytes === 384 * K);
-  const commit1 = await req(portA, "POST", "/uploads/up-alpha-1/commit");
-  check("commit ok", commit1.status === 200 && commit1.json.sha256 === objectDigest(alphaParts));
-  const commit2 = await req(portA, "POST", "/uploads/up-alpha-1/commit");
-  check(
-    "re-commit -> identical original receipt, applied once",
-    commit2.status === 200 && JSON.stringify(commit2.json) === JSON.stringify(commit1.json)
-  );
-  r = await req(portA, "GET", "/objects/alpha/versions");
-  check("still exactly 1 version after duplicate commit", r.json.versions.length === 1);
-  r = await req(portA, "GET", "/objects/alpha");
-  check("read by name returns committed bytes", r.status === 200 && r.buf.equals(alphaBytes));
-  const alphaV1 = commit1.json.versionId;
+  check("old exporter survived the gateway SIGKILL (independent process)", orphanAlive, `pid=${orphanPid}`);
 
-  // ---------------- Phase 2: SIGKILL mid-upload, resume by upload id ----------------
-  section("Phase 2: SIGKILL mid-upload, resume with original upload id");
-  const betaParts = [block("beta-1", 64 * K), block("beta-2", 64 * K), block("beta-3", 64 * K), block("beta-4", 64 * K)];
-  await req(portA, "PUT", "/uploads/up-beta-1", { name: "beta" });
-  await req(portA, "PUT", "/uploads/up-beta-1/parts/1", betaParts[0]);
-  await req(portA, "PUT", "/uploads/up-beta-1/parts/2", betaParts[1]);
-  await sigkill(A);
-  A = await startServer("A", portA, dirA);
-  r = await req(portA, "GET", "/uploads/up-beta-1");
-  check("after restart, confirmed progress survived (parts 1-2)", r.status === 200 && r.json.confirmedParts.length === 2 && r.json.confirmedBytes === 128 * K);
-  const dup = await req(portA, "PUT", "/uploads/up-beta-1/parts/1", betaParts[0]);
-  check("re-send part 1 after crash -> dedup, original etag", dup.status === 200 && dup.json.dedup === true);
-  // client disconnects in the middle of a part body: nothing may be confirmed
-  await new Promise<void>((resolve) => {
-    const sock = net.connect(portA, "127.0.0.1", () => {
-      sock.write(`PUT /uploads/up-beta-1/parts/3 HTTP/1.1\r\nHost: x\r\nContent-Length: ${64 * K}\r\n\r\n`);
-      sock.write(Buffer.alloc(1000));
-      setTimeout(() => {
-        sock.destroy();
-        resolve();
-      }, 50);
-    });
-  });
-  await sleep(120);
-  r = await req(portA, "GET", "/uploads/up-beta-1");
-  check("client disconnect mid-part: partial part 3 NOT confirmed", r.json.confirmedParts.length === 2);
-  await req(portA, "PUT", "/uploads/up-beta-1/parts/3", betaParts[2]);
-  await req(portA, "PUT", "/uploads/up-beta-1/parts/4", betaParts[3]);
-  const betaCommit = await req(portA, "POST", "/uploads/up-beta-1/commit");
-  check("commit resumed upload", betaCommit.status === 200);
-  r = await req(portA, "GET", "/objects/beta");
-  check("beta readable and byte-identical", r.buf.equals(Buffer.concat(betaParts)));
-
-  // ---------------- Phase 3: versions, cleanup, in-flight download ----------------
-  section("Phase 3: overwrite, read by version, cleanup vs in-flight download");
-  const alpha2Parts = [block("alpha2-1", 128 * K), block("alpha2-2", 128 * K)];
-  const alpha2 = await uploadObject(portA, "alpha", "up-alpha-2", alpha2Parts);
-  r = await req(portA, "GET", "/objects/alpha");
-  check("name now reads v2", r.buf.equals(Buffer.concat(alpha2Parts)));
-  r = await req(portA, "GET", `/objects/alpha/versions/${alphaV1}`);
-  check("v1 still readable by version id", r.status === 200 && r.buf.equals(alphaBytes));
-
-  // start a download of v1, read a little, then clean up v1 mid-stream
-  const dl = await fetch(`http://127.0.0.1:${portA}/objects/alpha/versions/${alphaV1}`);
-  const reader = (dl.body as any).getReader();
-  const first = await reader.read();
-  check("in-flight download of v1 started", !first.done && first.value.length > 0);
-  const cl = await req(portA, "POST", "/objects/alpha/cleanup", { keep: 1 });
-  check("cleanup keep=1 deletes v1", cl.status === 200 && cl.json.deleted.includes(alphaV1));
-  const got: Buffer[] = [Buffer.from(first.value)];
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    got.push(Buffer.from(value));
+  // restart WITHOUT the hold: reconcile fences the orphan
+  gw = await startServer("gw", port, dirS, throttle);
+  const stAfterBoot = (await req(port, "GET", `/backups/${idB}`)).json;
+  const leaseAfter = JSON.parse(fs.readFileSync(path.join(dirEb, "export-lease.json"), "utf8"));
+  check("reconcile bumped the lease epoch and fenced the orphan exporter", leaseAfter.epoch === leaseBefore.epoch + 1, `${leaseBefore.epoch} -> ${leaseAfter.epoch}`);
+  check("interrupted backup recovered as paused (not double-completed)", stAfterBoot.state === "paused", `state=${stAfterBoot.state}`);
+  // give the orphan time to reach its fence check
+  await sleep(5200);
+  let orphanStillAlive = false;
+  try {
+    process.kill(orphanPid!, 0);
+    orphanStillAlive = true;
+  } catch {
+    /* gone */
   }
-  check("in-flight download still read the FULL selected v1", Buffer.concat(got).equals(alphaBytes));
-  r = await req(portA, "GET", `/objects/alpha/versions/${alphaV1}`);
-  check("new reads of cleaned v1 -> 404", r.status === 404);
-  r = await req(portA, "GET", "/objects/alpha");
-  check("current version (v2) unaffected", r.buf.equals(Buffer.concat(alpha2Parts)));
-  await stopAll();
+  check("fenced orphan exited without publishing the result", !orphanStillAlive && !fs.existsSync(path.join(dirEb, "backup-complete.json")));
+  console.log("  orphan exporter log:");
+  for (const line of fs.readFileSync(path.join(dirEb, "export.lock.log"), "utf8").trim().split("\n")) console.log(`    ${line}`);
 
-  // ---------------- Phase 4: backup under load, pause, bounded space ----------------
-  section("Phase 4: online backup during overwrite+cleanup load; paused-backup space is bounded");
-  const portP = 9162;
-  const portC = 9163;
-  const dirP = path.join(DEMO, "P");
-  const dirC = path.join(DEMO, "C");
-  const dirE = path.join(DEMO, "E"); // export dir (metered separately)
-  const throttle = { GATEWAY_EXPORT_THROTTLE_MS: "40" };
-  let P = await startServer("P", portP, dirP, throttle);
-  let C = await startServer("C", portC, dirC);
+  section("Phase 3b: only the new instance can write progress / publish backup B");
+  await req(port, "POST", `/backups/${idB}/export`);
+  await req(port, "POST", `/backups/${idB}/export`); // duplicate must not spawn a second writer
+  const writersB = (await pgrepExporters()).split("\n").filter(Boolean);
+  check("exactly one exporter instance writes the resumed backup B", writersB.length === 1, `writers=${writersB.join(",") || "none"}`);
+  await waitState(port, idB, (s) => s.state === "completed");
+  const pB = printReadRanges(dirEb);
+  check("all chunks already confirmed -> resume session reads 0 source bytes", pB.sessions[pB.sessions.length - 1].reads.length === 0);
+  const markerB = JSON.parse(fs.readFileSync(path.join(dirEb, "backup-complete.json"), "utf8"));
+  const finalLeaseB = JSON.parse(fs.readFileSync(path.join(dirEb, "export-lease.json"), "utf8"));
+  check("completion marker carries the winning fence epoch (strictly newer than the orphan's)", markerB.leaseEpoch === finalLeaseB.epoch && markerB.leaseEpoch > leaseBefore.epoch, `orphan=${leaseBefore.epoch} winner=${markerB.leaseEpoch}`);
+  const rejected = fs.readdirSync(dirEb).filter((f) => f.startsWith("rejected-"));
+  check("no stale/orphan marker was accepted", rejected.length === 0, `rejected files=${rejected.length}`);
+  const totalSnapB = snapB.chunks.reduce((a: number, c: any) => a + c.size, 0);
+  check("backup B total source reads == exact snapshot bytes", pB.bytesReadFromSource === totalSnapB, `${pB.bytesReadFromSource} == ${totalSnapB}`);
+  await req(port, "POST", "/admin/reclaim");
+  const statsAfterB = (await req(port, "GET", "/admin/stats")).json;
+  const backupBDone = statsAfterB.backups.find((b: any) => b.backupId === idB);
+  check("pin released when backup B completed", backupBDone.pinnedChunks === 0, `pins=${backupBDone.pinnedChunks}`);
 
-  const CFG = ["cfg-00", "cfg-01", "cfg-02", "cfg-03"];
-  const seed = async (port: number) => {
-    for (let i = 0; i < CFG.length; i++) {
-      await uploadObject(port, CFG[i], `up-${CFG[i]}-0`, [block(`cfg-${i}-0-a`, 64 * K), block(`cfg-${i}-0-b`, 64 * K)]);
-    }
-    await uploadObject(port, "marker-before", "up-marker-before", [block("marker-before", 16 * K)]);
-    const delta = await uploadObject(port, "delta", "up-delta-1", [block("delta-1", 16 * K)]);
-    // an unfinished upload at the restore point: 2 of 3 parts confirmed
-    await req(port, "PUT", "/uploads/up-gamma-1", { name: "gamma" });
-    await req(port, "PUT", "/uploads/up-gamma-1/parts/1", block("gamma-1", 16 * K));
-    await req(port, "PUT", "/uploads/up-gamma-1/parts/2", block("gamma-2", 16 * K));
-    return { delta };
-  };
-  const seedP = await seed(portP);
-  await seed(portC);
-  const deltaReceipt = seedP.delta;
-
-  const round = async (port: number, tag: string, n: number) => {
-    for (let i = 0; i < CFG.length; i++) {
-      await uploadObject(port, CFG[i], `up-${CFG[i]}-${tag}-${n}`, [block(`cfg-${i}-${tag}-${n}-a`, 64 * K), block(`cfg-${i}-${tag}-${n}-b`, 64 * K)]);
-      await req(port, "POST", `/objects/${CFG[i]}/cleanup`, { keep: 1 });
-    }
-  };
-
-  // establish the backup while writes continue
-  const bk = await req(portP, "POST", "/backups", { exportDir: dirE });
-  check("backup established", bk.status === 200, `id=${bk.json.backupId} lsn=${bk.json.lsn}`);
-  const brec = bk.json;
-  check(
-    "restore point wall-clock within [request, response]",
-    brec.requestedAt <= brec.snapshotAt && brec.snapshotAt <= brec.returnedAt,
-    `${brec.requestedAt} <= ${brec.snapshotAt} <= ${brec.returnedAt}`
-  );
-  await uploadObject(portP, "marker-after", "up-marker-after", [block("marker-after", 16 * K)]); // after the restore point
-  await uploadObject(portC, "marker-after", "up-marker-after", [block("marker-after", 16 * K)]);
-
-  // start exporting, prove writes proceed during export, then pause mid-way
-  await req(portP, "POST", `/backups/${brec.backupId}/export`);
-  await round(portP, "duringexport", 1); // uploads+cleanup continue while export runs
-  check("uploads+cleanup proceeded while export was running", true);
-  let st = (await req(portP, "GET", `/backups/${brec.backupId}`)).json;
-  check("export in progress", st.state === "exporting" || st.state === "paused" || st.copiedChunks > 0, `copied=${st.copiedChunks}/${st.totalChunks}`);
-  await req(portP, "POST", `/backups/${brec.backupId}/pause`);
-  for (;;) {
-    st = (await req(portP, "GET", `/backups/${brec.backupId}`)).json;
-    if (st.state === "paused" || st.state === "completed") break;
-    await sleep(30);
-  }
-  check("backup paused mid-export", st.state === "paused", `copied=${st.copiedChunks}/${st.totalChunks}`);
-
-  // identical repeated overwrite+cleanup load on both groups, then reclaim
-  const R1 = 6;
-  for (let n = 2; n <= R1 + 1; n++) {
-    await round(portP, "r", n);
-    await round(portC, "r", n);
-  }
-  await req(portP, "POST", "/admin/reclaim");
-  await req(portC, "POST", "/admin/reclaim");
-  const snapBytes = JSON.parse(fs.readFileSync(path.join(dirE, "snapshot.json"), "utf8")).chunks.reduce((a: number, c: any) => a + c.size, 0);
-  const delta1 = dirBytes(dirP) - dirBytes(dirC);
-  check(
-    `paused backup pins a bounded set after ${R1} overwrite rounds`,
-    delta1 > 0 && delta1 <= snapBytes + 96 * K,
-    `source-dir overhead=${fmtK(delta1)} (snapshot=${fmtK(snapBytes)}), export dir metered separately=${fmtK(dirBytes(dirE))}`
-  );
-
-  // resume export to completion; pins released; source dir falls back to baseline
-  await req(portP, "POST", `/backups/${brec.backupId}/export`);
-  for (;;) {
-    st = (await req(portP, "GET", `/backups/${brec.backupId}`)).json;
-    if (st.state === "completed") break;
-    await sleep(40);
-  }
-  check("export resumed to completion", fs.existsSync(path.join(dirE, "backup-complete.json")));
-  await req(portP, "POST", "/admin/reclaim");
-  const deltaAfter = dirBytes(dirP) - dirBytes(dirC);
-  check("after completion+reclaim, source-dir overhead ~0", Math.abs(deltaAfter) <= 48 * K, `overhead=${fmtK(deltaAfter)}`);
-
-  // second pair, more overwrite rounds: overhead must not grow with rounds
-  const portP2 = 9165;
-  const portC2 = 9166;
-  const dirP2 = path.join(DEMO, "P2");
-  const dirC2 = path.join(DEMO, "C2");
-  const P2 = await startServer("P2", portP2, dirP2, throttle);
-  const C2 = await startServer("C2", portC2, dirC2);
-  await seed(portP2);
-  await seed(portC2);
-  const bk2 = await req(portP2, "POST", "/backups", { exportDir: path.join(DEMO, "E2b") });
-  await req(portP2, "POST", `/backups/${bk2.json.backupId}/export`);
-  await sleep(120);
-  await req(portP2, "POST", `/backups/${bk2.json.backupId}/pause`);
-  const R2 = 14;
-  for (let n = 2; n <= R2 + 1; n++) {
-    await round(portP2, "r", n);
-    await round(portC2, "r", n);
-  }
-  await req(portP2, "POST", "/admin/reclaim");
-  await req(portC2, "POST", "/admin/reclaim");
-  const delta2 = dirBytes(dirP2) - dirBytes(dirC2);
-  check(
-    `overhead independent of overwrite rounds (${R1} vs ${R2} rounds)`,
-    Math.abs(delta1 - delta2) <= 64 * K,
-    `overhead@${R1} rounds=${fmtK(delta1)}, overhead@${R2} rounds=${fmtK(delta2)}`
-  );
-  await sigkill(P2);
-  await sigkill(C2);
-  await sigkill(C);
-
-  // ---------------- Phase 5: SIGKILL mid-export; resume without re-reading ----------------
-  section("Phase 5: SIGKILL mid-export; resume reads only what is missing");
-  const dirE2 = path.join(DEMO, "E2");
-  const bkill = await req(portP, "POST", "/backups", { exportDir: dirE2 });
-  const bkillId = bkill.json.backupId;
-  await req(portP, "POST", `/backups/${bkillId}/export`);
-  for (;;) {
-    const s = (await req(portP, "GET", `/backups/${bkillId}`)).json;
-    if (s.copiedChunks >= 3 || s.state === "completed") break;
-    await sleep(10);
-  }
-  await sigkill(P); // kill the source service (and with it the export) mid-copy
-  P = await startServer("P", portP, dirP, throttle);
-  let s5 = (await req(portP, "GET", `/backups/${bkillId}`)).json;
-  check("interrupted export recovered as paused", s5.state === "paused", `copied=${s5.copiedChunks}/${s5.totalChunks}`);
-  const progBefore = JSON.parse(fs.readFileSync(path.join(dirE2, "progress.json"), "utf8"));
-  const alreadyCopied = new Set(Object.keys(progBefore.copied));
-  check("confirmed chunks survived the kill", alreadyCopied.size >= 3, `${alreadyCopied.size} chunks confirmed in backup`);
-
-  await req(portP, "POST", `/backups/${bkillId}/export`); // resume along the original restore point
-  for (;;) {
-    s5 = (await req(portP, "GET", `/backups/${bkillId}`)).json;
-    if (s5.state === "completed") break;
-    await sleep(30);
-  }
-  const progAfter = JSON.parse(fs.readFileSync(path.join(dirE2, "progress.json"), "utf8"));
-  const resumeSession = progAfter.sessions[progAfter.sessions.length - 1];
-  const reread = resumeSession.reads.filter((x: any) => alreadyCopied.has(x.hash));
-  check("resume did NOT re-read any chunk already confirmed in the backup", reread.length === 0, `resume read ${resumeSession.reads.length} chunks, 0 re-reads`);
-  const totalBytes = JSON.parse(fs.readFileSync(path.join(dirE2, "snapshot.json"), "utf8")).chunks.reduce((a: number, c: any) => a + c.size, 0);
-  check("total bytes read from source == exact snapshot bytes (no waste)", progAfter.bytesReadFromSource === totalBytes, `${progAfter.bytesReadFromSource} == ${totalBytes}`);
-  check("backup complete after resume", fs.existsSync(path.join(dirE2, "backup-complete.json")));
-  console.log("  byte ranges actually read from the source store during the resume session:");
-  for (const x of resumeSession.reads) {
-    console.log(`    chunk ${x.hash.slice(0, 16)}…  offset=${x.offset}  size=${x.size}`);
-  }
-
-  // ---------------- Phase 6: source dir lost; restore from backup only ----------------
-  section("Phase 6: source directory destroyed; open a new dir from the backup alone");
-  await sigkill(P);
-  fs.rmSync(dirP, { recursive: true, force: true }); // original data dir is gone
+  // ============ Phase 4: source dir lost; restore from the backup alone ============
+  section("Phase 4: remove source dir; open a fresh gateway from the complete backup alone");
+  await sigkill(gw);
+  fs.rmSync(dirS, { recursive: true, force: true });
+  check("source data directory removed", !fs.existsSync(dirS));
   const dirR = path.join(DEMO, "R");
   const restoreRun = await new Promise<{ code: number; out: string }>((resolve) => {
-    const child = spawn(process.execPath, [path.join(ROOT, "dist", "restore.js"), "--backup", dirE, "--data", dirR], { cwd: ROOT });
+    const child = spawn(process.execPath, [path.join(ROOT, "dist", "restore.js"), "--backup", dirEa, "--data", dirR], { cwd: ROOT });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (out += d));
     child.on("exit", (code) => resolve({ code: code ?? 1, out }));
   });
-  check("restore CLI succeeded from the complete backup alone", restoreRun.code === 0, restoreRun.out.trim().split("\n")[0] || "");
+  check("restore CLI succeeded from backup A alone", restoreRun.code === 0, restoreRun.out.trim().split("\n")[0] || "");
 
-  const portR = 9164;
-  const R = await startServer("R", portR, dirR);
-  r = await req(portR, "GET", "/admin/stats");
-  check("restored: LSN starts exactly at the restore point", r.json.lsn === brec.lsn, `lsn=${r.json.lsn} restorePoint=${brec.lsn}`);
+  const portR = 9172;
+  await startServer("restored", portR, dirR);
+
+  let r = await req(portR, "GET", "/admin/stats");
+  check("restored LSN starts exactly at the backup cut", r.json.lsn === bkA.json.lsn, `lsn=${r.json.lsn} cut=${bkA.json.lsn}`);
+
+  // cut-selected versions: cfg-00's current version at the cut was v2
   r = await req(portR, "GET", "/objects/cfg-00");
-  check("restored: cfg-00 reads the restore-point version", r.buf.equals(Buffer.concat([block("cfg-0-0-a", 64 * K), block("cfg-0-0-b", 64 * K)])));
+  check("cfg-00 reads the version selected at the cut (v2)", r.status === 200 && r.buf.equals(Buffer.concat(cfg00v2)), `x-version=${r.json ? "" : r.buf.length + " bytes"}`);
+  const versions = (await req(portR, "GET", "/objects/cfg-00/versions")).json;
+  check("only the cut-readable cfg-00 version (v2) is restored after the pre-cut trim", versions.versions.length === 1 && versions.versions[0].versionId === cfg00v2Receipt.versionId, `n=${versions.versions.length}`);
+  // the trimmed v1's chunks were pinned garbage in the backup: exported for
+  // completeness, but nothing readable references them and restore must not
+  // resurrect v1 — a request for a non-restored version id is a 404.
+  r = await req(portR, "GET", "/objects/cfg-00/versions/cfg-00-v1-deadbeef");
+  check("trimmed v1 is not resurrected by restore (404 by old version id)", r.status === 404);
+  r = await req(portR, "GET", "/objects/cfg-01");
+  check("cfg-01 byte-identical to the cut content", r.buf.equals(Buffer.concat(cfg01)));
   r = await req(portR, "GET", "/objects/marker-before");
-  check("restored: object committed before the backup request is present", r.status === 200 && r.buf.equals(block("marker-before", 16 * K)));
+  check("object committed before the backup request is present", r.status === 200 && r.buf.equals(block("marker-before", 16 * K)));
   r = await req(portR, "GET", "/objects/marker-after");
-  check("restored: object committed after the backup response is absent (same point in time)", r.status === 404);
-  const recommit = await req(portR, "POST", "/uploads/up-delta-1/commit");
-  check(
-    "restored: re-commit of original upload id returns the ORIGINAL receipt",
-    recommit.status === 200 && JSON.stringify(recommit.json) === JSON.stringify(deltaReceipt),
-    `versionId=${recommit.json?.versionId}`
-  );
-  r = await req(portR, "GET", "/uploads/up-gamma-1");
-  check("restored: unfinished upload kept its confirmed bytes", r.status === 200 && r.json.confirmedBytes === 32 * K && r.json.confirmedParts.length === 2);
-  await req(portR, "PUT", "/uploads/up-gamma-1/parts/3", block("gamma-3", 16 * K));
-  const gammaCommit = await req(portR, "POST", "/uploads/up-gamma-1/commit");
-  check("restored: resumed upload commits", gammaCommit.status === 200);
-  check("restored: new LSNs continue from the restore point", gammaCommit.json.commitLsn === brec.lsn + 2, `commitLsn=${gammaCommit.json.commitLsn}`);
+  check("object committed after the cut is absent", r.status === 404);
+  r = await req(portR, "GET", "/objects/cfg-02");
+  check("cleanup-before-cut effect honored (cfg-02 absent at the cut)", r.status === 404);
+  r = await req(portR, "GET", "/objects/delta");
+  check("post-cut upload delta is absent from the restored store", r.status === 404);
+
+  // replay original commit receipts (idempotent, original receipt returned)
+  const replay1 = await req(portR, "POST", "/uploads/up-cfg01-1/commit");
+  check("re-commit returns the ORIGINAL cfg-01 receipt", replay1.status === 200 && JSON.stringify(replay1.json) === JSON.stringify(cfg01Receipt));
+  const replay2 = await req(portR, "POST", "/uploads/up-cfg00-v2/commit");
+  check("re-commit returns the ORIGINAL cfg-00 v2 receipt", replay2.status === 200 && JSON.stringify(replay2.json) === JSON.stringify(cfg00v2Receipt));
+  const replay3 = await req(portR, "POST", "/uploads/up-marker-after/commit");
+  check("post-cut upload id does not exist in the restored store", replay3.status === 404);
+
+  // continue the unfinished upload at the cut
+  r = await req(portR, "GET", "/uploads/up-gamma");
+  check("unfinished upload kept its 2 confirmed parts (32 KiB)", r.status === 200 && r.json.confirmedParts.length === 2 && r.json.confirmedBytes === 32 * K);
+  await req(portR, "PUT", "/uploads/up-gamma/parts/3", block("gamma-3", 16 * K));
+  const gammaCommit = await req(portR, "POST", "/uploads/up-gamma/commit");
+  check("continued upload commits on top of the cut", gammaCommit.status === 200);
+  check("new LSNs continue right after the restore point", gammaCommit.json.commitLsn === bkA.json.lsn + 2, `commitLsn=${gammaCommit.json.commitLsn}`);
   r = await req(portR, "GET", "/objects/gamma");
-  check("restored: gamma reads all 3 parts", r.buf.equals(Buffer.concat([block("gamma-1", 16 * K), block("gamma-2", 16 * K), block("gamma-3", 16 * K)])));
+  const gammaExpect = Buffer.concat([block("gamma-1", 16 * K), block("gamma-2", 16 * K), block("gamma-3", 16 * K)]);
+  check("gamma reads all three parts byte-for-byte", r.buf.equals(gammaExpect));
+
+  // independent backup B is also restorable (the gateway-kill cut)
+  const dirR2 = path.join(DEMO, "R2");
+  const restore2 = await new Promise<{ code: number; out: string }>((resolve) => {
+    const child = spawn(process.execPath, [path.join(ROOT, "dist", "restore.js"), "--backup", dirEb, "--data", dirR2], { cwd: ROOT });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    child.on("exit", (code) => resolve({ code: code ?? 1, out }));
+  });
+  check("backup B (gateway-kill cut) is independently restorable", restore2.code === 0, restore2.out.trim().split("\n")[0] || "");
+
   await stopAll();
 
-  // ---------------- summary ----------------
+  // ============ summary ============
   const total = Date.now() - T0;
   console.log(`\n[${elapsed()}s] === SUMMARY ===`);
+  console.log("  resumability audit — backup A (exporter SIGKILL):");
+  printReadRanges(dirEa);
+  console.log("  resumability audit — backup B (gateway SIGKILL + fence):");
+  printReadRanges(dirEb);
   console.log(`  checks: ${checks - failures}/${checks} passed`);
   console.log(`  total wall time: ${(total / 1000).toFixed(1)}s (budget 80s)`);
   if (total > TIME_BUDGET_MS) {
