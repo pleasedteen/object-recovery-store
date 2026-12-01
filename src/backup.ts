@@ -24,16 +24,63 @@ interface ExportProgress {
   sessions: Array<{ startedAt: string; endedAt?: string; reads: Array<{ hash: string; offset: number; size: number }> }>;
 }
 
-function writeFileAtomic(file: string, data: string | Buffer): void {
+function writeFileAtomic(file: string, data: string | Buffer): Promise<void> {
   const tmp = file + ".tmp-" + crypto.randomUUID();
-  fs.writeFileSync(tmp, data);
-  const fd = fs.openSync(tmp, "r");
-  try {
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmp, file);
+  return new Promise((resolve, reject) => {
+    fs.writeFile(tmp, data, (errW) => {
+      if (errW) return reject(errW);
+      fs.open(tmp, "r", (errOpen, fd) => {
+        if (errOpen) return reject(errOpen);
+        fs.fsync(fd, (errSync) => {
+          fs.close(fd, () => {
+            if (errSync) return reject(errSync);
+            fs.rename(tmp, file, (errRen) => (errRen ? reject(errRen) : resolve()));
+          });
+        });
+      });
+    });
+  });
+}
+
+/**
+ * Stream one immutable chunk from the source store into the export dir without
+ * ever holding the event loop for a whole-chunk blocking read/write. The copy is
+ * published atomically (tmp -> rename) and fsynced, so a SIGKILL can never leave
+ * a half-written chunk that progress.json would mistake for a confirmed one.
+ */
+function streamChunkAtomic(src: string, dest: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    fs.mkdir(path.dirname(dest), { recursive: true }, (errMk) => {
+      if (errMk) return reject(errMk);
+      const tmp = dest + ".tmp-" + crypto.randomUUID();
+      const rs = fs.createReadStream(src);
+      const ws = fs.createWriteStream(tmp);
+      let settled = false;
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        rs.destroy();
+        ws.destroy();
+        fs.unlink(tmp, () => reject(err));
+      };
+      rs.on("error", fail);
+      ws.on("error", fail);
+      ws.on("finish", () => {
+        const fd = fs.openSync(tmp, "r");
+        try {
+          fs.fsyncSync(fd); // durability of the published chunk before we record progress
+        } finally {
+          fs.closeSync(fd);
+        }
+        fs.rename(tmp, dest, (errRen) => {
+          if (errRen) return fail(errRen);
+          settled = true;
+          resolve();
+        });
+      });
+      rs.pipe(ws);
+    });
+  });
 }
 
 export class BackupManager {
@@ -57,6 +104,7 @@ export class BackupManager {
       requestedAt: b.requestedAt,
       snapshotAt: b.snapshotAt,
       returnedAt: b.returnedAt,
+      materializing: b.state === "pinning",
       totalChunks: b.pinnedChunks.length || (progress ? Object.keys(progress.copied).length : 0),
       copiedChunks: copied,
       bytesReadFromSource: progress?.bytesReadFromSource ?? 0,
@@ -80,8 +128,8 @@ export class BackupManager {
     return JSON.parse(fs.readFileSync(p, "utf8"));
   }
 
-  private saveProgress(b: BackupRec, p: ExportProgress): void {
-    writeFileAtomic(this.progressPath(b), JSON.stringify(p));
+  private async saveProgress(b: BackupRec, p: ExportProgress): Promise<void> {
+    await writeFileAtomic(this.progressPath(b), JSON.stringify(p));
   }
 
   /** Start (or resume) an export. Runs cooperatively in-process; returns immediately. */
@@ -89,6 +137,12 @@ export class BackupManager {
     const b = this.store.getBackup(backupId);
     if (b.state === "completed") return;
     if (this.tasks.has(backupId)) return; // already running
+    if (b.state === "pinning") {
+      // The create request returned already, but its deferred materialization
+      // (pin set + snapshot at the original cut) has not landed yet. Export must
+      // wait for it rather than block the caller on a full-library traversal.
+      throw new HttpError(409, "backup_materializing", `backup ${backupId} is still materializing its cut; retry export shortly`);
+    }
     b.stopRequested = false;
     this.store.setBackupState(backupId, "exporting");
     const task = this.runExport(b)
@@ -111,10 +165,10 @@ export class BackupManager {
 
   private async runExport(b: BackupRec): Promise<void> {
     const snap: StateFile = this.store.backupSnapshot(b);
-    fs.mkdirSync(path.join(b.exportDir, "chunks"), { recursive: true });
+    await fs.promises.mkdir(path.join(b.exportDir, "chunks"), { recursive: true });
     // The export dir must be self-contained for restore: persist the snapshot there first.
     const snapPath = path.join(b.exportDir, "snapshot.json");
-    if (!fs.existsSync(snapPath)) writeFileAtomic(snapPath, JSON.stringify(snap));
+    if (!fs.existsSync(snapPath)) await writeFileAtomic(snapPath, JSON.stringify(snap));
 
     let progress = this.loadProgress(b);
     if (!progress) {
@@ -122,14 +176,14 @@ export class BackupManager {
     }
     const session = { startedAt: new Date().toISOString(), endedAt: undefined as string | undefined, reads: [] as Array<{ hash: string; offset: number; size: number }> };
     progress.sessions.push(session);
-    this.saveProgress(b, progress);
+    await this.saveProgress(b, progress);
 
     const wanted = snap.chunks.map((c) => c.hash).sort();
     const sizeOf = new Map(snap.chunks.map((c) => [c.hash, c.size]));
     for (const hash of wanted) {
       if (b.stopRequested) {
         session.endedAt = new Date().toISOString();
-        this.saveProgress(b, progress);
+        await this.saveProgress(b, progress);
         this.store.setBackupState(b.backupId, "paused");
         return;
       }
@@ -137,23 +191,23 @@ export class BackupManager {
       if (progress.copied[hash] !== undefined && fs.existsSync(dest)) {
         continue; // already confirmed in the backup: do NOT re-read from source
       }
-      // Read exactly this chunk's bytes from the source store and record the range.
-      const data = this.store.readChunk(hash);
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      writeFileAtomic(dest, data); // atomic publish in the export dir
+      // Stream exactly this chunk's bytes from the source store (no blocking
+      // whole-chunk read) and record the byte range actually read.
+      const src = this.store.chunkPath(hash);
+      await streamChunkAtomic(src, dest); // atomic + fsynced publish in the export dir
       const size = sizeOf.get(hash)!;
       progress.copied[hash] = size;
       progress.bytesReadFromSource += size;
       session.reads.push({ hash, offset: 0, size });
-      this.saveProgress(b, progress); // checkpoint after every chunk: resume never re-reads it
+      await this.saveProgress(b, progress); // checkpoint after every chunk: resume never re-reads it
       if (this.throttleMs > 0) await new Promise((r) => setTimeout(r, this.throttleMs));
       else await new Promise((r) => setImmediate(r)); // yield so uploads/cleans never wait on export
     }
 
     session.endedAt = new Date().toISOString();
-    this.saveProgress(b, progress);
+    await this.saveProgress(b, progress);
     // Atomic completion marker: a backup is restorable iff this file exists.
-    writeFileAtomic(
+    await writeFileAtomic(
       path.join(b.exportDir, "backup-complete.json"),
       JSON.stringify({
         format: 1,

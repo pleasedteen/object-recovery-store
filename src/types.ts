@@ -65,7 +65,11 @@ export interface ChunkMeta {
   readers: number; // in-flight downloads (transient, not journaled)
 }
 
-export type BackupState = "active" | "exporting" | "paused" | "completed" | "deleted";
+// "pinning": the create request already installed + journaled the cut's pin set
+// (so reclaim can never remove a chunk the cut needs); only the metadata
+// snapshot serialization + file write is still finishing off the request path.
+// "active": snapshot file materialized, export may start.
+export type BackupState = "pinning" | "active" | "exporting" | "paused" | "completed" | "deleted";
 
 export interface BackupRec {
   backupId: string;
@@ -115,4 +119,14 @@ export type JournalEntry =
   | { lsn: number; type: "object_deleted"; name: string }
   | { lsn: number; type: "chunk_freed"; hash: string }
   | { lsn: number; type: "backup_created"; backup: BackupRec }
+  | { lsn: number; type: "backup_snapshot_ready"; backupId: string }
   | { lsn: number; type: "backup_state"; backupId: string; state: BackupState };
+
+/** Counters proving request-path work does not grow with library size. */
+export interface StoreMetrics {
+  // version/upload metadata entries traversed synchronously by POST /backups
+  // (the full metadata serialization is deferred, so this stays at zero)
+  createBackupVersionScans: number;
+  // chunk entries examined by foreground reclaim calls (candidate set, not the map)
+  reclaimCandidateScans: number;
+}

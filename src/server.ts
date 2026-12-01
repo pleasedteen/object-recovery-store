@@ -128,7 +128,18 @@ export function createServer(store: Store, backups: BackupManager): http.Server 
           return sendJson(res, 200, backups.status(id));
         }
         if (method === "POST" && segs.length === 3 && segs[2] === "export") {
-          backups.startExport(id);
+          try {
+            backups.startExport(id);
+          } catch (err) {
+            // Materialization of the cut is still running off-path: wait briefly
+            // (cooperatively, without blocking other requests) and retry once.
+            if (err instanceof HttpError && err.code === "backup_materializing") {
+              await new Promise((r) => setTimeout(r, 100));
+              backups.startExport(id);
+            } else {
+              throw err;
+            }
+          }
           return sendJson(res, 200, backups.status(id));
         }
         if (method === "POST" && segs.length === 3 && segs[2] === "pause") {
@@ -152,6 +163,12 @@ export function createServer(store: Store, backups: BackupManager): http.Server 
       if (method === "POST" && segs[1] === "checkpoint") {
         store.checkpoint();
         return sendJson(res, 200, { lsn: store.lsn });
+      }
+      if (method === "POST" && segs[1] === "metrics-reset") {
+        const was = { ...store.metrics };
+        store.metrics.createBackupVersionScans = 0;
+        store.metrics.reclaimCandidateScans = 0;
+        return sendJson(res, 200, { reset: was });
       }
     }
 
@@ -225,6 +242,7 @@ if (require.main === module) {
   const port = Number(arg("--port", "8080"));
   const dataDir = arg("--data", "./data")!;
   const store = new Store(dataDir);
+  store.retainCutSnapshots = process.env.GATEWAY_RETAIN_CUTS === "1";
   store.open();
   const backups = new BackupManager(store);
   const server = createServer(store, backups);

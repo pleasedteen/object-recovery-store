@@ -9,7 +9,8 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "restore": "node dist/restore.js",
-    "demo": "tsc -p tsconfig.json && node dist/demo.js"
+    "demo": "tsc -p tsconfig.json && node dist/demo.js",
+    "verify": "tsc -p tsconfig.json && node dist/verify.js"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
