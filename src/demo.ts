@@ -92,7 +92,7 @@ async function startServer(tag: string, port: number, dataDir: string, env: Reco
 }
 
 async function sigkill(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) return; // already gone (e.g. self-killed)
   const done = new Promise((r) => child.once("exit", r));
   child.kill("SIGKILL");
   await done;
@@ -431,6 +431,230 @@ async function main(): Promise<void> {
   check("restored: new LSNs continue from the restore point", gammaCommit.json.commitLsn === brec.lsn + 2, `commitLsn=${gammaCommit.json.commitLsn}`);
   r = await req(portR, "GET", "/objects/gamma");
   check("restored: gamma reads all 3 parts", r.buf.equals(Buffer.concat([block("gamma-1", 16 * K), block("gamma-2", 16 * K), block("gamma-3", 16 * K)])));
+  await stopAll();
+
+  // ---------------- Phase 7: two stores race the same export dir ----------------
+  section("Phase 7: two stores, one export dir; hard-kill before the create reply; mixed-cut rejection; 8-round bounded overhead");
+  const portX = 9167;
+  const portY = 9168;
+  const dirX = path.join(DEMO, "X"); // first store: the winner
+  const dirY = path.join(DEMO, "Y"); // second store: the loser
+  const dirCtrl = path.join(DEMO, "Ctrl"); // identical load, no backup
+  const dirEx = path.join(DEMO, "EX"); // contested export dir
+  const dirExKill = path.join(DEMO, "EXK"); // claimed-then-killed export dir
+  const throttleX = { GATEWAY_EXPORT_THROTTLE_MS: "40" };
+  let X = await startServer("X", portX, dirX, throttleX);
+  let Y = await startServer("Y", portY, dirY);
+  const Ctrl = await startServer("Ctrl", 9169, dirCtrl);
+  const seedXY = async (port: number, tag: string) => {
+    for (let i = 0; i < CFG.length; i++) {
+      await uploadObject(port, CFG[i], `up-${tag}-${CFG[i]}-0`, [block(`x-${i}-a`, 64 * K), block(`x-${i}-b`, 64 * K)]);
+    }
+  };
+  await seedXY(portX, "x");
+  await seedXY(portY, "y");
+  await seedXY(9169, "ctrl");
+  const xStatsBefore = (await req(portX, "GET", "/admin/stats")).json;
+  const yStatsBefore = (await req(portY, "GET", "/admin/stats")).json;
+  const xBytesBefore = dirBytes(dirX);
+  const yBytesBefore = dirBytes(dirY);
+
+  // both create a backup into the same dir, in parallel
+  const [bx, by] = await Promise.all([
+    req(portX, "POST", "/backups", { exportDir: dirEx }),
+    req(portY, "POST", "/backups", { exportDir: dirEx }),
+  ]);
+  check("exactly one store wins the export dir", (bx.status === 200) !== (by.status === 200), `X=${bx.status} Y=${by.status}`);
+  const winPort = bx.status === 200 ? portX : portY;
+  const loserPort = bx.status === 200 ? portY : portX;
+  const winRec = bx.status === 200 ? bx.json : by.json;
+  const loserResp = bx.status === 200 ? by : bx;
+  check("loser gets an explicit conflict receipt (409 export_dir_conflict + owner)",
+    loserResp.status === 409 && loserResp.json?.error?.code === "export_dir_conflict" && !!loserResp.json?.error?.details?.owner,
+    `code=${loserResp.json?.error?.code}`);
+  const loserStatsAfter = (await req(loserPort, "GET", "/admin/stats")).json;
+  check("loser's collision journals nothing (no backup record, no pins)",
+    loserStatsAfter.backups.length === (bx.status === 200 ? yStatsBefore.backups.length : xStatsBefore.backups.length) &&
+      JSON.stringify(loserStatsAfter.backups) === JSON.stringify(bx.status === 200 ? yStatsBefore.backups : xStatsBefore.backups));
+  check("winner can export to completion", await (async () => {
+    await req(winPort, "POST", `/backups/${winRec.backupId}/export`);
+    for (;;) {
+      const s = (await req(winPort, "GET", `/backups/${winRec.backupId}`)).json;
+      if (s.state === "completed") return true;
+      if (s.state === "failed") return false;
+      await sleep(30);
+    }
+  })(), `backupId=${winRec.backupId}`);
+  const winnerBytesAfter = bx.status === 200 ? dirBytes(dirX) - xBytesBefore : dirBytes(dirY) - yBytesBefore;
+  check("winner's completion released its pins (source overhead ~0)", Math.abs(winnerBytesAfter) <= 48 * K, `overhead=${fmtK(winnerBytesAfter)}`);
+
+  // second store still gets a clear conflict after the winner finished
+  const loserAgain = await req(loserPort, "POST", "/backups", { exportDir: dirEx });
+  check("loser retrying the dir still gets a conflict (never clobbers a complete backup)",
+    loserAgain.status === 409 && loserAgain.json?.error?.code === "export_dir_conflict");
+
+  // ---- SIGKILL right after claiming the dir, before the create reply ----
+  let Xk = await startServer("Xk", 9170, path.join(DEMO, "Xk"), { GATEWAY_CRASH_AFTER_CLAIM: "1" });
+  const dirXk = path.join(DEMO, "Xk");
+  await seedXY(9170, "xk");
+  let killedClaim: any = null;
+  let bkKill: Resp;
+  try {
+    bkKill = await req(9170, "POST", "/backups", { exportDir: dirExKill });
+  } catch (e) {
+    bkKill = { status: 0, buf: Buffer.alloc(0), json: null } as Resp; // connection died: no reply
+  }
+  check("store was SIGKILLed before answering the create request", bkKill.status === 0 || bkKill.status >= 500, `status=${bkKill.status}`);
+  await sigkill(Xk);
+  killedClaim = JSON.parse(fs.readFileSync(path.join(dirExKill, ".gateway-owner.json"), "utf8"));
+  check("the killed store's claim survived on disk (with its restore-point snapshot)",
+    !!killedClaim?.backupId && fs.existsSync(path.join(dirExKill, "snapshot.json")));
+
+  // another store tries to take that dir while nothing legally holds it -> conflict
+  const ySteal = await req(loserPort, "POST", "/backups", { exportDir: dirExKill });
+  check("dir claimed by the killed store is not silently taken by another store",
+    ySteal.status === 409 && ySteal.json?.error?.code === "export_dir_conflict",
+    `status=${ySteal.status}`);
+
+  // the killed store restarts and completes a backup in the very same dir
+  Xk = await startServer("Xk", 9170, dirXk);
+  const xkRecover = await req(9170, "POST", "/backups", { exportDir: dirExKill });
+  check("after restart the killed store completes one backup in the original dir at its claimed restore point",
+    xkRecover.status === 200 && xkRecover.json?.lsn === killedClaim.lsn && (await req(9170, "GET", `/backups/${xkRecover.json?.backupId}`)).status === 200,
+    `backupId=${xkRecover.json?.backupId} lsn=${xkRecover.json?.lsn} claim=${killedClaim.backupId} lsn=${killedClaim.lsn}`);
+  await req(9170, "POST", `/backups/${xkRecover.json.backupId}/export`);
+  let xkSt: any;
+  for (;;) {
+    xkSt = (await req(9170, "GET", `/backups/${xkRecover.json.backupId}`)).json;
+    if (xkSt.state === "completed" || xkSt.state === "failed") break;
+    await sleep(30);
+  }
+  check("restarted store's backup completed (restorable marker present)",
+    xkSt.state === "completed" && fs.existsSync(path.join(dirExKill, "backup-complete.json")));
+  const xkRestore = await new Promise<{ code: number; out: string }>((resolve) => {
+    const child = spawn(process.execPath, [path.join(ROOT, "dist", "restore.js"), "--backup", dirExKill, "--data", path.join(DEMO, "Rk")], { cwd: ROOT });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    child.on("exit", (code) => resolve({ code: code ?? 1, out }));
+  });
+  check("the escaped backup restores independently", xkRestore.code === 0, xkRestore.out.trim().split("\n")[0] || "");
+
+  // ---- a dir tampered with another cut's progress/completion is rejected ----
+  const tampered = path.join(DEMO, "EXt");
+  fs.mkdirSync(tampered, { recursive: true });
+  fs.copyFileSync(path.join(dirEx, "snapshot.json"), path.join(tampered, "snapshot.json"));
+  const foreignLsn = JSON.parse(fs.readFileSync(path.join(dirEx, "snapshot.json"), "utf8")).lsn + 5;
+  fs.writeFileSync(path.join(tampered, "progress.json"), JSON.stringify({ backupId: "bkp-foreign", lsn: foreignLsn, copied: {}, bytesReadFromSource: 0, sessions: [] }));
+  const yTamper = await req(loserPort, "POST", "/backups", { exportDir: tampered });
+  check("dir with another cut's progress -> explicit 409 (mixed-cut), no backup created",
+    yTamper.status === 409 && (yTamper.json?.error?.code === "export_dir_conflict" || yTamper.json?.error?.code === "export_dir_mixed"),
+    `code=${yTamper.json?.error?.code}`);
+  const tamTamper = await req(winPort, "POST", "/backups", { exportDir: tampered });
+  check("even the winning store refuses a dir carrying foreign progress",
+    tamTamper.status === 409 && tamTamper.json?.error?.code === "export_dir_mixed",
+    `code=${tamTamper.json?.error?.code}`);
+
+  // ---- 8 overwrite rounds on the loser; it retries the contested dir each round ----
+  const loserRounds = 8;
+  for (let n = 1; n <= loserRounds; n++) {
+    for (let i = 0; i < CFG.length; i++) {
+      // 4 x 64 KiB = 256 KiB of fresh data per round, then cleanup (same as Ctrl).
+      await uploadObject(loserPort, CFG[i], `up-y-${CFG[i]}-r${n}`, [block(`lx-${i}-r${n}`, 16 * K), block(`lxb-${i}-r${n}`, 16 * K), block(`lxc-${i}-r${n}`, 16 * K), block(`lxd-${i}-r${n}`, 16 * K)]);
+      await req(loserPort, "POST", `/objects/${CFG[i]}/cleanup`, { keep: 1 });
+      await uploadObject(9169, CFG[i], `up-ctrl-${CFG[i]}-r${n}`, [block(`lx-${i}-r${n}`, 16 * K), block(`lxb-${i}-r${n}`, 16 * K), block(`lxc-${i}-r${n}`, 16 * K), block(`lxd-${i}-r${n}`, 16 * K)]);
+      await req(9169, "POST", `/objects/${CFG[i]}/cleanup`, { keep: 1 });
+    }
+    const retry = await req(loserPort, "POST", "/backups", { exportDir: dirEx }); // retry the conflict each round
+    check(`round ${n}: loser still gets a conflict retrying the winner's dir`, retry.status === 409 && retry.json?.error?.code === "export_dir_conflict");
+  }
+  // stop writes, reclaim both sides, then compare total logical bytes
+  await req(loserPort, "POST", "/admin/reclaim");
+  await req(9169, "POST", "/admin/reclaim");
+  const loserDir = loserPort === portX ? dirX : dirY;
+  const loserOverhead = dirBytes(loserDir) - dirBytes(dirCtrl);
+  check("after 8 rounds of 256 KiB + stop-writes/reclaim, loser overhead over no-backup control < 64 KiB",
+    loserOverhead < 64 * K,
+    `loser=${fmtK(dirBytes(loserDir))} ctrl=${fmtK(dirBytes(dirCtrl))} overhead=${fmtK(loserOverhead)}`);
+  check("loser holds no backup / no pins after losing every round", (await req(loserPort, "GET", "/admin/stats")).json.backups.length === 0);
+  check("export dirs are metered separately", dirBytes(dirEx) > 0, `EX=${fmtK(dirBytes(dirEx))}`);
+
+  // ---- resume after tampering: another cut's progress in the backup's own dir ----
+  const dirZ = path.join(DEMO, "EXZ");
+  const zBk = await req(winPort, "POST", "/backups", { exportDir: dirZ });
+  const zProg = path.join(dirZ, "progress.json");
+  fs.writeFileSync(zProg, JSON.stringify({ backupId: "bkp-other-cut", lsn: zBk.json.lsn + 7, copied: {}, bytesReadFromSource: 0, sessions: [] }));
+  const zExport = await req(winPort, "POST", `/backups/${zBk.json.backupId}/export`);
+  check("resume refuses progress mixed in from another cut (409 export_dir_mixed)",
+    zExport.status === 409 && zExport.json?.error?.code === "export_dir_mixed",
+    `code=${zExport.json?.error?.code}`);
+  check("no completion marker was written for the mixed dir", !fs.existsSync(path.join(dirZ, "backup-complete.json")));
+
+  // ---- log compaction (checkpoint) + SIGKILL: resume from original progress ----
+  const winDir = bx.status === 200 ? dirX : dirY;
+  const dirLog = path.join(DEMO, "LOG");
+  const bkL = await req(winPort, "POST", "/backups", { exportDir: dirLog });
+  check("winner establishes a new backup for the compaction test", bkL.status === 200, `id=${bkL.json.backupId} lsn=${bkL.json.lsn}`);
+  await req(winPort, "POST", `/backups/${bkL.json.backupId}/export`);
+  for (;;) {
+    const s = (await req(winPort, "GET", `/backups/${bkL.json.backupId}`)).json;
+    if (s.copiedChunks >= 4 || s.state === "completed") break;
+    await sleep(10);
+  }
+  await req(winPort, "POST", `/backups/${bkL.json.backupId}/pause`);
+  for (;;) {
+    const s = (await req(winPort, "GET", `/backups/${bkL.json.backupId}`)).json;
+    if (s.state === "paused" || s.state === "completed") break;
+    await sleep(20);
+  }
+  const progL = JSON.parse(fs.readFileSync(path.join(dirLog, "progress.json"), "utf8"));
+  const copiedL = Object.keys(progL.copied);
+  const cp = await req(winPort, "POST", "/admin/checkpoint"); // log compaction / rotation
+  check("log compaction ran (journal rotated, checkpoint written)", cp.status === 200 && fs.readdirSync(path.join(winDir, "checkpoints")).some((f) => f.startsWith("state-")), `lsn=${cp.json.lsn}`);
+  await sigkill(bx.status === 200 ? X : Y);
+  const W = await startServer("W", winPort, winDir, throttleX);
+  let sL = (await req(winPort, "GET", `/backups/${bkL.json.backupId}`)).json;
+  check("after compaction+SIGKILL the backup record survived as paused", sL.state === "paused" && sL.copiedChunks === copiedL.length, `state=${sL.state} copied=${sL.copiedChunks}/${copiedL.length}`);
+  await req(winPort, "POST", `/backups/${bkL.json.backupId}/export`);
+  for (;;) {
+    sL = (await req(winPort, "GET", `/backups/${bkL.json.backupId}`)).json;
+    if (sL.state === "completed" || sL.state === "failed") break;
+    await sleep(30);
+  }
+  const progAfterLog = JSON.parse(fs.readFileSync(path.join(dirLog, "progress.json"), "utf8"));
+  const resumeLog = progAfterLog.sessions[progAfterLog.sessions.length - 1];
+  const rereadLog = resumeLog.reads.filter((x: any) => copiedL.includes(x.hash));
+  check("resumed along the original rest-point, re-reading none of the confirmed chunks", sL.state === "completed" && rereadLog.length === 0 && progAfterLog.lsn === bkL.json.lsn,
+    `state=${sL.state} re-reads=${rereadLog.length} lsn=${progAfterLog.lsn}`);
+  const logRestore = await new Promise<{ code: number; out: string }>((resolve) => {
+    const child = spawn(process.execPath, [path.join(ROOT, "dist", "restore.js"), "--backup", dirLog, "--data", path.join(DEMO, "RLOG")], { cwd: ROOT });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    child.on("exit", (code) => resolve({ code: code ?? 1, out }));
+  });
+  check("the compacted+resumed backup restores independently", logRestore.code === 0, logRestore.out.trim().split("\n")[0] || "");
+
+  // ---- a completion marker from another cut is rejected by restore ----
+  const dirBad = path.join(DEMO, "BAD");
+  fs.mkdirSync(dirBad, { recursive: true });
+  for (const f of ["snapshot.json", "backup-complete.json", "progress.json"]) fs.copyFileSync(path.join(dirLog, f), path.join(dirBad, f));
+  const badMarker = JSON.parse(fs.readFileSync(path.join(dirBad, "backup-complete.json"), "utf8"));
+  badMarker.lsn += 3;
+  fs.writeFileSync(path.join(dirBad, "backup-complete.json"), JSON.stringify(badMarker));
+  const badRestore = await new Promise<{ code: number; out: string }>((resolve) => {
+    const child = spawn(process.execPath, [path.join(ROOT, "dist", "restore.js"), "--backup", dirBad, "--data", path.join(DEMO, "RBAD")], { cwd: ROOT });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    child.on("exit", (code) => resolve({ code: code ?? 1, out }));
+  });
+  check("restore refuses a completion record mixed in from another cut",
+    badRestore.code !== 0 && /mixed export dir/i.test(badRestore.out),
+    (badRestore.out.match(/refusing to restore: .*/i) ?? [badRestore.out.trim().split("\n")[0]])[0]);
+
+  await sigkill(X);
+  await sigkill(Y);
   await stopAll();
 
   // ---------------- summary ----------------

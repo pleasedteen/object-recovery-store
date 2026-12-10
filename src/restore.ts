@@ -28,6 +28,9 @@ export function restore(backupDir: string, dataDir: string): { lsn: number; obje
     throw new Error(`snapshot.json sha256 mismatch (expected ${complete.snapshotSha256}, got ${digest})`);
   }
   const snap: StateFile = JSON.parse(snapRaw.toString("utf8"));
+  if (complete.lsn !== snap.lsn) {
+    throw new Error(`refusing to restore: completion marker lsn ${complete.lsn} != snapshot lsn ${snap.lsn} (mixed export dir)`);
+  }
 
   if (fs.existsSync(dataDir) && fs.readdirSync(dataDir).length > 0) {
     throw new Error(`refusing to restore into non-empty directory: ${dataDir}`);

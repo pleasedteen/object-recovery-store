@@ -84,18 +84,27 @@ export class BackupManager {
     writeFileAtomic(this.progressPath(b), JSON.stringify(p));
   }
 
-  /** Start (or resume) an export. Runs cooperatively in-process; returns immediately. */
+  /** Start (or resume) an export. Runs cooperatively in-process; returns immediately.
+   *  Throws 409 synchronously if the export dir no longer belongs to this cut. */
   startExport(backupId: string): void {
     const b = this.store.getBackup(backupId);
     if (b.state === "completed") return;
     if (this.tasks.has(backupId)) return; // already running
     b.stopRequested = false;
+    this.store.validateExportDir(b);
     this.store.setBackupState(backupId, "exporting");
     const task = this.runExport(b)
       .catch((err) => {
         b.lastError = String(err && err.message ? err.message : err);
         try {
-          if (this.store.getBackup(backupId).state === "exporting") this.store.setBackupState(backupId, "paused");
+          const cur = this.store.getBackup(backupId);
+          if (cur.state === "exporting") {
+            // A conflicting / mixed export dir is terminal: this backup can never
+            // own it, so it must not stay pinned forever. Ordinary IO errors keep
+            // the backup resumable.
+            const conflict = err instanceof HttpError && err.code.startsWith("export_dir_");
+            this.store.setBackupState(backupId, conflict ? "failed" : "paused");
+          }
         } catch {
           /* store may be closed */
         }
@@ -110,6 +119,8 @@ export class BackupManager {
   }
 
   private async runExport(b: BackupRec): Promise<void> {
+    // Refuse to touch a dir that carries another store's / another cut's records.
+    this.store.validateExportDir(b);
     const snap: StateFile = this.store.backupSnapshot(b);
     fs.mkdirSync(path.join(b.exportDir, "chunks"), { recursive: true });
     // The export dir must be self-contained for restore: persist the snapshot there first.
@@ -126,6 +137,13 @@ export class BackupManager {
 
     const wanted = snap.chunks.map((c) => c.hash).sort();
     const sizeOf = new Map(snap.chunks.map((c) => [c.hash, c.size]));
+    const claimedByOther = () => {
+      try {
+        return this.store.readClaim(b.exportDir)?.storeId !== this.store.storeId;
+      } catch {
+        return false;
+      }
+    };
     for (const hash of wanted) {
       if (b.stopRequested) {
         session.endedAt = new Date().toISOString();
@@ -133,15 +151,18 @@ export class BackupManager {
         this.store.setBackupState(b.backupId, "paused");
         return;
       }
+      if (claimedByOther()) throw new HttpError(409, "export_dir_conflict", `export directory ${b.exportDir} was claimed by another store mid-export`, { exportDir: b.exportDir, backupId: b.backupId });
       const dest = path.join(b.exportDir, "chunks", hash.slice(0, 2), hash);
       if (progress.copied[hash] !== undefined && fs.existsSync(dest)) {
         continue; // already confirmed in the backup: do NOT re-read from source
       }
       // Read exactly this chunk's bytes from the source store and record the range.
       const data = this.store.readChunk(hash);
+      const csize = sizeOf.get(hash)!;
+      if (data.length !== csize) throw new HttpError(500, "chunk_size_mismatch", `chunk ${hash} has ${data.length} bytes at the source, snapshot expects ${csize}`);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       writeFileAtomic(dest, data); // atomic publish in the export dir
-      const size = sizeOf.get(hash)!;
+      const size = csize;
       progress.copied[hash] = size;
       progress.bytesReadFromSource += size;
       session.reads.push({ hash, offset: 0, size });
@@ -152,6 +173,9 @@ export class BackupManager {
 
     session.endedAt = new Date().toISOString();
     this.saveProgress(b, progress);
+    // Re-check before publishing the completion marker: only the cut that still
+    // owns the dir may declare it complete.
+    this.store.validateExportDir(b);
     // Atomic completion marker: a backup is restorable iff this file exists.
     writeFileAtomic(
       path.join(b.exportDir, "backup-complete.json"),

@@ -12,7 +12,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 function sendError(res: http.ServerResponse, err: unknown): void {
   if (res.destroyed) return; // client already gone (e.g. disconnected mid-upload)
   if (err instanceof HttpError) {
-    sendJson(res, err.status, { error: { code: err.code, message: err.message } });
+    sendJson(res, err.status, { error: { code: err.code, message: err.message, details: err.details ?? null } });
   } else {
     sendJson(res, 500, { error: { code: "internal", message: String(err) } });
   }

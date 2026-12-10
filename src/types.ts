@@ -65,7 +65,7 @@ export interface ChunkMeta {
   readers: number; // in-flight downloads (transient, not journaled)
 }
 
-export type BackupState = "active" | "exporting" | "paused" | "completed" | "deleted";
+export type BackupState = "active" | "exporting" | "paused" | "completed" | "deleted" | "failed";
 
 export interface BackupRec {
   backupId: string;

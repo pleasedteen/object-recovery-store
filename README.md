@@ -101,11 +101,25 @@ curl -X POST  localhost:8080/uploads/up-1/commit
 
 ```
 <exportDir>/
+  .gateway-owner.json     归属记录：storeId + backupId + lsn（原子发布，先到先得）
   snapshot.json           时点元数据（名称、版本、上传回执、未完成上传的已确认分段）
   chunks/<aa>/<sha256>    数据块
   progress.json           断点续做与审计状态（每块落盘一次）
   backup-complete.json    完成标记（原子写入；存在即"完整备份"，恢复的前提）
 ```
+
+**同一导出目录只归一个库**：`POST /backups` 用硬链接原子地发布归属记录，两个库
+同时指向同一目录时只有一方成功；落败方收到 `409 export_dir_conflict`（附 owner
+与 attemptedBy），且不写日志、不加钉住、不占源目录空间。归属记录随导出目录持久，
+强杀后存活。
+
+**建立回执前被强杀**：归属记录与 `snapshot.json` 在应答前已落盘。原库重启后再次
+`POST /backups` 到原目录即可在原目录完成一份备份（若归属记录指向的备份记录也
+已重放则续原任务，否则重新取时点）；其他库在该目录上始终得到冲突，不会静默接管。
+
+**混入其他切点的进度/完成记录**（归属记录、`snapshot.json`、`progress.json`、
+`backup-complete.json` 任一与本次切点不符）→ `409 export_dir_mixed`，导出/恢复
+拒绝继续。切点 LSN 因此严格一致，恢复只接受同一时点。
 
 ### 管理
 
@@ -148,3 +162,8 @@ node dist/restore.js --backup .demo/E --data ./newdir
   到基线）。导出目录单独计量。
 - **续做不重读**：导出进度逐块落盘在导出目录；源服务或导出被强杀后，续做
   只读缺失块，`GET /backups/{id}/progress` 可核对每次会话实际读取的范围。
+- **互斥与冲突回执**：导出目录由归属记录独占，两库竞争只有一方成功，另一方
+  得到 409 且不产生任何状态。归属记录、快照、进度、完成标记的切点 LSN 必须
+  一致，混入其他切点即报错（导出与恢复都拒绝）。
+- **占用有界**：落败库不建立备份，源目录无额外钉住；8 轮各 256 KiB 的覆盖 +
+  回收后，其源目录总逻辑字节与无备份对照的差值严格小于 64 KiB（导出目录另计）。
