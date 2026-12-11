@@ -2,6 +2,7 @@ import * as http from "http";
 import * as fs from "fs";
 import { Store, HttpError } from "./store";
 import { BackupManager } from "./backup";
+import { ArchiveManager } from "./archive";
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body, null, 0);
@@ -29,7 +30,7 @@ async function readJsonBody(req: http.IncomingMessage): Promise<any> {
   }
 }
 
-export function createServer(store: Store, backups: BackupManager): http.Server {
+export function createServer(store: Store, backups: BackupManager, archives: ArchiveManager): http.Server {
   const server = http.createServer(async (req, res) => {
     try {
       await route(req, res);
@@ -141,6 +142,40 @@ export function createServer(store: Store, backups: BackupManager): http.Server 
       }
     }
 
+    // ---- archives ----
+    if (segs[0] === "archives") {
+      if (method === "POST" && segs.length === 1) {
+        const body = await readJsonBody(req);
+        const rec = archives.create(String(body.backupId ?? ""), String(body.exportDir ?? ""));
+        return sendJson(res, 200, archives.status(rec.archiveId));
+      }
+      if (method === "GET" && segs.length === 1) {
+        return sendJson(res, 200, { archives: archives.list().map((a) => archives.status(a.archiveId)) });
+      }
+      if (segs.length >= 2) {
+        const id = segs[1];
+        if (method === "GET" && segs.length === 2) return sendJson(res, 200, archives.status(id));
+        if (method === "POST" && segs.length === 3 && segs[2] === "pause") {
+          archives.pause(id);
+          return sendJson(res, 200, archives.status(id));
+        }
+        if (method === "POST" && segs.length === 3 && segs[2] === "resume") {
+          archives.resume(id);
+          return sendJson(res, 200, archives.status(id));
+        }
+        if (method === "POST" && segs.length === 3 && segs[2] === "flush") {
+          archives.flushNow(id);
+          return sendJson(res, 200, archives.status(id));
+        }
+        if (method === "POST" && segs.length === 3 && segs[2] === "checkpoint") {
+          // force a journal compaction while writing continues; retention keeps
+          // the unarchived tail, so archiving can still backfill it
+          store.checkpoint();
+          return sendJson(res, 200, { lsn: store.lsn, archivedThroughLsn: archives.status(id).archivedThroughLsn });
+        }
+      }
+    }
+
     // ---- admin ----
     if (segs[0] === "admin") {
       if (method === "POST" && segs[1] === "reclaim") {
@@ -227,7 +262,9 @@ if (require.main === module) {
   const store = new Store(dataDir);
   store.open();
   const backups = new BackupManager(store);
-  const server = createServer(store, backups);
+  const archives = new ArchiveManager(store);
+  archives.init();
+  const server = createServer(store, backups, archives);
   server.listen(port, () => {
     console.log(`[gateway] listening on :${port}  data=${dataDir}  lsn=${store.lsn}`);
   });

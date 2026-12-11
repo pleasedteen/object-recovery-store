@@ -433,6 +433,170 @@ async function main(): Promise<void> {
   check("restored: gamma reads all 3 parts", r.buf.equals(Buffer.concat([block("gamma-1", 16 * K), block("gamma-2", 16 * K), block("gamma-3", 16 * K)])));
   await stopAll();
 
+  // ---------------- Phase 7: continuous archiving after a full backup ----------------
+  section("Phase 7: continuous archive after full backup; paused + log compaction + SIGKILL; restore any point");
+  const portQ = 9167;
+  const dirQ = path.join(DEMO, "Q");
+  const dirFull = path.join(DEMO, "QFULL"); // complete full backup
+  const dirArc = path.join(DEMO, "QARC"); // continuous archive (delta only)
+  const dirRB = path.join(DEMO, "RB"); // restore by commit receipt
+  const dirRP = path.join(DEMO, "RP"); // restore by part LSN
+  let Q = await startServer("Q", portQ, dirQ);
+
+  // Load: 8 MiB invariant data plus a name overwritten 16 times, 16 KiB each,
+  // only the newest version kept. All sizes chosen so the archive (delta) is tiny.
+  const INV_PARTS: Buffer[] = Array.from({ length: 8 }, (_, i) => block(`invariant-${i}`, 1024 * K)); // 8 MiB
+  await uploadObject(portQ, "invariant", "up-invariant-0", INV_PARTS);
+  const invBytes = Buffer.concat(INV_PARTS);
+  check("8 MiB invariant object stored", (await req(portQ, "GET", "/objects/invariant")).buf.equals(invBytes));
+
+  // Full backup, exported to completion.
+  const fullBk = await req(portQ, "POST", "/backups", { exportDir: dirFull });
+  const fullId = fullBk.json.backupId;
+  await req(portQ, "POST", `/backups/${fullId}/export`);
+  for (;;) {
+    const s = (await req(portQ, "GET", `/backups/${fullId}`)).json;
+    if (s.state === "completed") break;
+    await sleep(30);
+  }
+  check("full backup completed (contains the 8 MiB object)", fs.existsSync(path.join(dirFull, "backup-complete.json")), `${fmtK(dirBytes(dirFull))}`);
+
+  // Enable continuous archiving, then pause it before the load runs.
+  const arc = await req(portQ, "POST", "/archives", { backupId: fullId, exportDir: dirArc });
+  check(
+    "continuous archive enabled after the full backup",
+    arc.status === 200 && arc.json.baseLsn >= fullBk.json.lsn && fs.existsSync(path.join(dirArc, "base-state.json")),
+    `archive=${arc.json.archiveId} baseLsn=${arc.json.baseLsn} (backup lsn=${fullBk.json.lsn})`
+  );
+  const arcId = arc.json.archiveId;
+  await req(portQ, "POST", `/archives/${arcId}/pause`);
+  check("archive paused", (await req(portQ, "GET", `/archives/${arcId}`)).json.state === "paused");
+
+  // An unfinished upload whose confirmed parts must survive the SIGKILL window.
+  await req(portQ, "PUT", "/uploads/up-stream-1", { name: "stream" });
+  const streamParts = [block("stream-1", 16 * K), block("stream-2", 16 * K), block("stream-3", 16 * K)];
+  const partLsns: number[] = [];
+  for (let i = 0; i < streamParts.length; i++) {
+    const pr = await req(portQ, "PUT", `/uploads/up-stream-1/parts/${i + 1}`, streamParts[i]);
+    partLsns[i] = pr.json.confirmedLsn;
+  }
+  const lastPartLsn = partLsns[2];
+  check("unfinished upload confirmed 3 parts during the archive window", lastPartLsn > fullBk.json.lsn, `lastPartLsn=${lastPartLsn}`);
+
+  // 16 consecutive overwrites of "rolling", each 16 KiB of new data, keep=1.
+  const rollBytes: Buffer[] = [];
+  const rollReceipts: any[] = [];
+  for (let i = 1; i <= 16; i++) {
+    const body = block(`rolling-${i}`, 16 * K);
+    rollBytes[i] = body;
+    const rc = await uploadObject(portQ, "rolling", `up-rolling-${i}`, [body]);
+    rollReceipts[i] = rc;
+    await req(portQ, "POST", "/objects/rolling/cleanup", { keep: 1 });
+  }
+  const rcAll = await req(portQ, "GET", "/objects/rolling/versions");
+  check("only the newest rolling version remains in the source", rcAll.json.versions.length === 1 && rcAll.json.current === rollReceipts[16].versionId);
+
+  // Log compaction while the archive is paused, then SIGKILL the source.
+  const arcBeforeCk = (await req(portQ, "GET", `/archives/${arcId}`)).json.archivedThroughLsn;
+  const ck = await req(portQ, "POST", `/archives/${arcId}/checkpoint`);
+  check(
+    "source journal compacted while paused (archive stays put, tail retained)",
+    ck.status === 200 && ck.json.archivedThroughLsn === arcBeforeCk && arcBeforeCk >= fullBk.json.lsn,
+    `ckptLsn=${ck.json.lsn} archivedThrough=${ck.json.archivedThroughLsn} (backup lsn=${fullBk.json.lsn})`
+  );
+  const journalFilesDuringPause = fs.readdirSync(path.join(dirQ, "journal")).length;
+  check("paused archive kept the unarchived journal tail across compaction", journalFilesDuringPause >= 1, `${journalFilesDuringPause} journal file(s)`);
+  await sigkill(Q);
+  Q = await startServer("Q", portQ, dirQ);
+  let arcSt = (await req(portQ, "GET", `/archives/${arcId}`)).json;
+  check(
+    "after restart the archive backfilled the whole paused window",
+    arcSt.archivedThroughLsn >= rollReceipts[16].commitLsn,
+    `archivedThrough=${arcSt.archivedThroughLsn} >= lastCommit=${rollReceipts[16].commitLsn}`
+  );
+  const arcBytes = dirBytes(dirArc);
+  check("archive delta (excluding the full backup) is under 1 MiB", arcBytes <= 1 * 1024 * K, `${fmtK(arcBytes)} over 16 overwrite rounds + 8 MiB invariant`);
+
+  // Take the source away entirely; only the full backup + archive remain.
+  await sigkill(Q);
+  fs.rmSync(dirQ, { recursive: true, force: true });
+
+  const runRestore = (args: string[]) =>
+    new Promise<{ code: number; out: string }>((resolve) => {
+      const child = spawn(process.execPath, [path.join(ROOT, "dist", "restore.js"), ...args], { cwd: ROOT });
+      let out = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (out += d));
+      child.on("exit", (code) => resolve({ code: code ?? 1, out }));
+    });
+
+  // Restore exactly at the v8 commit receipt, then confirm that point in time.
+  const v8 = rollReceipts[8];
+  const rr = await runRestore(["--backup", dirFull, "--archive", dirArc, "--receipt", "up-rolling-8", "--data", dirRB]);
+  check("restore by commit receipt (v8) succeeded", rr.code === 0, rr.out.trim().split("\n")[0]);
+
+  const portRB = 9168;
+  const RB = await startServer("RB", portRB, dirRB);
+  r = await req(portRB, "GET", "/admin/stats");
+  check("restored-to-receipt: LSN is exactly the v8 commit LSN", r.json.lsn === v8.commitLsn, `lsn=${r.json.lsn} want=${v8.commitLsn}`);
+  r = await req(portRB, "GET", "/objects/rolling");
+  check("restored-to-receipt: rolling reads the v8 bytes as just confirmed", r.status === 200 && r.buf.equals(rollBytes[8]));
+  r = await req(portRB, "GET", "/objects/rolling/versions");
+  const vids = (r.json.versions ?? []).map((v: any) => v.versionId);
+  check("restored-to-receipt: later versions (v9..v16) are absent", !vids.includes(rollReceipts[9].versionId) && !vids.includes(rollReceipts[16].versionId), `versions=${vids.length}`);
+  r = await req(portRB, "POST", "/uploads/up-rolling-8/commit");
+  check(
+    "restored-to-receipt: re-commit with the ORIGINAL upload id returns the ORIGINAL receipt",
+    r.status === 200 && JSON.stringify(r.json) === JSON.stringify(v8)
+  );
+  r = await req(portRB, "GET", "/objects/invariant");
+  check("restored-to-receipt: the 8 MiB invariant object is byte-identical", r.buf.equals(invBytes));
+  await stopAll();
+
+  // Restore to the moment the archive last backfilled after restart (which is
+  // after part 3 was confirmed and after all 16 overwrite rounds), then verify
+  // the point in time and continue the unfinished upload with its original id.
+  const rp = await runRestore(["--backup", dirFull, "--archive", dirArc, "--lsn", String(arcSt.archivedThroughLsn), "--data", dirRP]);
+  check("restore by LSN succeeded", rp.code === 0, rp.out.trim().split("\n")[0]);
+  const portRP = 9169;
+  const RP = await startServer("RP", portRP, dirRP);
+  r = await req(portRP, "GET", "/admin/stats");
+  check("restored-to-lsn: LSN is exactly the requested point", r.json.lsn === arcSt.archivedThroughLsn, `lsn=${r.json.lsn} want=${arcSt.archivedThroughLsn}`);
+  r = await req(portRP, "GET", "/uploads/up-stream-1");
+  check("restored-to-lsn: the unfinished upload kept exactly its 3 confirmed parts", r.status === 200 && r.json.confirmedParts.length === 3 && r.json.confirmedBytes === 48 * K);
+  r = await req(portRP, "GET", "/objects/rolling");
+  check("restored-to-lsn: rolling is at the newest source version (v16)", r.status === 200 && r.buf.equals(rollBytes[16]));
+  r = await req(portRP, "PUT", "/uploads/up-stream-1/parts/4", block("stream-4", 16 * K));
+  const streamCommit = await req(portRP, "POST", "/uploads/up-stream-1/commit");
+  check("restored-to-lsn: continued uploading with the original upload id and committed", streamCommit.status === 200);
+  r = await req(portRP, "GET", "/objects/stream");
+  check(
+    "restored-to-lsn: stream reads all 4 parts after continuing",
+    r.buf.equals(Buffer.concat([...streamParts, block("stream-4", 16 * K)]))
+  );
+  await stopAll();
+
+  // Restore exactly at the moment part 2 was confirmed, then continue the same
+  // upload from that point with its original id.
+  const dirRS = path.join(DEMO, "RS");
+  const rs = await runRestore(["--backup", dirFull, "--archive", dirArc, "--lsn", String(partLsns[1]), "--data", dirRS]);
+  check("restore at an individual part-confirmation LSN succeeded", rs.code === 0, rs.out.trim().split("\n")[0]);
+  const portRS = 9170;
+  const RS = await startServer("RS", portRS, dirRS);
+  r = await req(portRS, "GET", "/admin/stats");
+  check("restored-to-part: LSN is exactly the part-2 LSN", r.json.lsn === partLsns[1], `lsn=${r.json.lsn} want=${partLsns[1]}`);
+  r = await req(portRS, "GET", "/uploads/up-stream-1");
+  check("restored-to-part: exactly 2 parts confirmed at that moment", r.status === 200 && r.json.confirmedParts.length === 2 && r.json.confirmedBytes === 32 * K);
+  r = await req(portRS, "PUT", `/uploads/up-stream-1/parts/3`, streamParts[2]);
+  check("restored-to-part: re-uploading part 3 after restore is accepted", r.status === 200);
+  r = await req(portRS, "POST", "/uploads/up-stream-1/commit");
+  check("restored-to-part: commit from the restored point succeeds", r.status === 200);
+  r = await req(portRS, "GET", "/objects/stream");
+  check("restored-to-part: stream reads all 3 parts", r.buf.equals(Buffer.concat(streamParts)));
+  r = await req(portRS, "GET", "/objects/rolling");
+  check("restored-to-part: rolling did not exist yet at that LSN (404)", r.status === 404, `status=${r.status}`);
+  await stopAll();
+
   // ---------------- summary ----------------
   const total = Date.now() - T0;
   console.log(`\n[${elapsed()}s] === SUMMARY ===`);

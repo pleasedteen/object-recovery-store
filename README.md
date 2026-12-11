@@ -116,14 +116,55 @@ curl -X POST  localhost:8080/uploads/up-1/commit
 | `POST` | `/admin/checkpoint` | 立即写检查点并截断日志 |
 | `GET` | `/health` | 健康检查 |
 
+### 连续归档
+
+在完整备份之后可开启连续归档，把备份时点之后的增量持续归档，用于源库丢失
+后恢复到窗口内的任意分段确认点或提交回执。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/archives` | `{"backupId":"...","exportDir":"..."}` 在完整备份之后开启；返回 `baseLsn` 与 `exportDir` |
+| `GET` | `/archives` | 全部归档会话 |
+| `GET` | `/archives/{id}` | 状态、已归档到的 LSN、分段范围、占用 |
+| `POST` | `/archives/{id}/pause` | 暂停归档（源日志尾部与所需块被保留，不被清理） |
+| `POST` | `/archives/{id}/resume` | 续做归档 |
+| `POST` | `/archives/{id}/flush` | 立即把当前保留的日志尾归档为一段（同步） |
+| `POST` | `/archives/{id}/checkpoint` | 强制整理源日志（演练日志整理后强杀：尾部因保留策略仍可补齐） |
+
+归档目录（单独计量，不含完整备份）：
+
+```
+<archiveDir>/
+  archive.json              头部：所属备份、baseLsn
+  base-state.json           开启归档时的一致性元数据切点
+  segments/<from>-<to>.json 连续的日志记录段（每次归档一段）
+  chunks/<aa>/<sha256>      仅增量块（完整备份中已有的块不重复复制）
+```
+
+- 归档只承载"增量"：仅复制备份或历史段中尚不存在的块，占用与写入增量成正比，
+  与库大小无关（8 MiB 不变数据不重复归档）。
+- **暂停也保留历史**：归档暂停期间，源库检查点/日志整理不会丢弃归档位点之后的
+  日志，未归档尾部引用的块也被回收器钉住。因此"日志整理 + 强杀"后重启，归档在
+  启动时从保留的日志尾部自动补齐。
+- 恢复时可指定 `--lsn`（任一分段确认或任意 LSN）或 `--receipt <uploadId>`（某次
+  提交的原始上传标识）：落点严格为该笔刚确认时的状态，名称指向、全部可读版本、
+  提交回执与未完成上传的已确认字节都一致；原上传标识继续可用。
+
 ## 恢复
 
 ```bash
-node dist/restore.js --backup .demo/E --data ./newdir
+# 仅完整备份
+node dist/restore.js --backup .demo/QFULL --data ./newdir
+
+# 完整备份 + 连续归档，恢复到某次提交回执（原始上传标识）
+node dist/restore.js --backup .demo/QFULL --archive .demo/QARC --receipt up-rolling-8 --data ./newdir
+
+# 恢复到某个分段确认 LSN
+node dist/restore.js --backup .demo/QFULL --archive .demo/QARC --lsn 16 --data ./newdir
 ```
 
 仅接受含 `backup-complete.json` 的完整备份；逐块校验 sha256 后写入新目录的
-检查点。新目录与原目录完全独立，LSN 从恢复时点继续。恢复后：
+检查点。给定 `--archive` 时先取归档 base 切点，再重放至所选 LSN。新目录与原目录完全独立，LSN 从恢复时点继续。恢复后：
 
 - 原上传标识仍可用：已提交的上传重复提交返回原回执；未完成的上传从已确认
   分段续传；
@@ -148,3 +189,7 @@ node dist/restore.js --backup .demo/E --data ./newdir
   到基线）。导出目录单独计量。
 - **续做不重读**：导出进度逐块落盘在导出目录；源服务或导出被强杀后，续做
   只读缺失块，`GET /backups/{id}/progress` 可核对每次会话实际读取的范围。
+- **连续归档**：完整备份之后的增量持续写入归档；归档只承载增量块，占用与写入
+  增量成正比（演示中 16 轮 ×16 KiB 覆盖 + 8 MiB 不变数据，归档除完整备份外
+  < 1 MiB）。暂停期间保留未归档日志尾与所需块，"日志整理 + 强杀"后重启自动
+  补齐；可恢复到任一分段确认 LSN 或提交回执，并用原上传标识继续采集。

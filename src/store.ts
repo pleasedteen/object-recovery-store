@@ -12,6 +12,7 @@ import {
   UploadRec,
   VersionRec,
 } from "./types";
+import { ReplayState, applyEntry, chunkOf, entryChunks, serializeState, stateFromFile } from "./replay";
 
 export class HttpError extends Error {
   constructor(public status: number, public code: string, message: string) {
@@ -67,6 +68,19 @@ export class Store {
   private journalSeq = 0;
   private entriesSinceCheckpoint = 0;
 
+  /**
+   * WAL retention floor for continuous archiving. When set, checkpoints never
+   * discard a journal file that still contains an entry above this LSN; the
+   * unarchived tail therefore survives journal consolidation ("log 整理") and a
+   * SIGKILL, so archiving can backfill it after restart.
+   */
+  private journalRetentionFromLsn: number | null = null;
+  /** Chunks held only for the archive backlog (transient, recomputed on boot). */
+  private retentionPins = new Set<string>();
+  /** In-process observers of committed journal entries (archive writer). */
+  private appendListeners: Array<(e: JournalEntry) => void> = [];
+  private journalFloorFile: string;
+
   lsn = 0;
   names = new Map<string, string>(); // name -> current versionId
   versions = new Map<string, VersionRec>();
@@ -81,6 +95,7 @@ export class Store {
     this.journalDir = path.join(dataDir, "journal");
     this.checkpointsDir = path.join(dataDir, "checkpoints");
     this.backupsMetaDir = path.join(dataDir, "backups");
+    this.journalFloorFile = path.join(dataDir, "journal-floor.json");
   }
 
   // ------------------------------------------------------------- lifecycle
@@ -89,8 +104,12 @@ export class Store {
     for (const d of [this.dataDir, this.chunksDir, path.join(this.chunksDir, "tmp"), this.journalDir, this.checkpointsDir, this.backupsMetaDir]) {
       fs.mkdirSync(d, { recursive: true });
     }
+    this.loadJournalFloor();
     this.loadCheckpointAndReplay();
     this.openJournal();
+    // Recompute the transient retention pins (archive backlog) before sweeping,
+    // so chunks that an unfinished archive still needs are never orphan-swept.
+    if (this.journalRetentionFromLsn !== null) this.refreshRetentionPins();
     // An export interrupted by SIGKILL must be resumable: mark it paused; the
     // client (or demo) resumes it explicitly via POST /backups/{id}/export.
     for (const b of this.backups.values()) {
@@ -126,7 +145,7 @@ export class Store {
     if (ckpts.length > 0) {
       const last = ckpts[ckpts.length - 1];
       const state: StateFile = JSON.parse(fs.readFileSync(path.join(this.checkpointsDir, last), "utf8"));
-      this.loadStateFile(state);
+      this.adoptState(stateFromFile(state, true));
       ckptLsn = state.lsn;
       // drop older checkpoints
       for (const f of ckpts.slice(0, -1)) fs.unlinkSync(path.join(this.checkpointsDir, f));
@@ -153,88 +172,147 @@ export class Store {
     if (entries.length > 0) this.lsn = Math.max(this.lsn, entries[entries.length - 1].lsn);
   }
 
-  private loadStateFile(s: StateFile): void {
-    this.names = new Map(Object.entries(s.names));
-    this.versions = new Map();
-    for (const v of s.versions) this.versions.set(v.versionId, { ...v, deleted: false });
-    this.uploads = new Map();
-    for (const u of s.uploads) {
-      this.uploads.set(u.uploadId, {
-        uploadId: u.uploadId,
-        name: u.name,
-        state: u.state,
-        createdLsn: u.createdLsn,
-        parts: new Map(u.parts.map((p) => [p.partNumber, p])),
-        receipt: u.receipt,
-      });
-    }
-    this.chunks = new Map();
-    for (const c of s.chunks) this.chunks.set(c.hash, { hash: c.hash, size: c.size, refs: 0, pins: 0, readers: 0 });
-    // recompute refs from versions + active uploads
-    for (const v of this.versions.values()) for (const c of v.chunks) this.chunk(c.hash).refs++;
-    for (const u of this.uploads.values()) if (u.state === "active") for (const p of u.parts.values()) this.chunk(p.hash).refs++;
-    // restore backup jobs and their pins
-    this.backups = new Map();
-    for (const b of s.backups ?? []) {
-      this.backups.set(b.backupId, { ...b, stopRequested: false });
-      if (b.state !== "completed" && b.state !== "deleted") {
-        for (const h of b.pinnedChunks) this.chunk(h).pins++;
-      }
-    }
-    this.nameSeq = new Map();
-    for (const v of this.versions.values()) {
-      const m = /-v(\d+)-[0-9a-f]{6}$/.exec(v.versionId);
-      if (m) this.nameSeq.set(v.name, Math.max(this.nameSeq.get(v.name) ?? 0, Number(m[1])));
-    }
+  private adoptState(s: ReplayState): void {
+    this.names = s.names;
+    this.versions = s.versions;
+    this.uploads = s.uploads;
+    this.chunks = s.chunks;
+    this.backups = s.backups;
+    this.nameSeq = s.nameSeq;
   }
 
   /** Serialize the full metadata state (used for checkpoints and backup snapshots). */
   toStateFile(): StateFile {
-    // Every chunk that must survive a restart: referenced by live state OR held
-    // by a backup pin (pinned garbage is still owed to an unfinished backup).
-    const chunkSet = new Map<string, ChunkRef>();
-    for (const c of this.chunks.values()) {
-      if (c.refs > 0 || c.pins > 0) chunkSet.set(c.hash, { hash: c.hash, size: c.size });
-    }
-    const names: Record<string, string> = {};
-    for (const [n, v] of this.names) names[n] = v;
-    return {
-      format: 1,
-      lsn: this.lsn,
-      names,
-      versions: [...this.versions.values()].filter((v) => !v.deleted).map((v) => ({
-        versionId: v.versionId,
-        name: v.name,
-        size: v.size,
-        sha256: v.sha256,
-        chunks: v.chunks,
-        createdLsn: v.createdLsn,
-      })),
-      uploads: [...this.uploads.values()].map((u) => ({
-        uploadId: u.uploadId,
-        name: u.name,
-        state: u.state,
-        createdLsn: u.createdLsn,
-        parts: [...u.parts.values()].sort((a, b) => a.partNumber - b.partNumber),
-        receipt: u.receipt,
-      })),
-      chunks: [...chunkSet.values()],
-      backups: [...this.backups.values()].map((b) => ({ ...b })),
-    };
+    // Every chunk that must survive a restart: referenced by live state, held by
+    // a backup pin (pinned garbage is still owed to an unfinished backup), or
+    // retained so the unarchived journal tail stays replayable.
+    return serializeState(this as unknown as ReplayState, this.lsn, this.retentionPins);
   }
 
   checkpoint(): void {
     const state = this.toStateFile();
     writeFileAtomic(path.join(this.checkpointsDir, `state-${state.lsn}.json`), JSON.stringify(state));
-    // rotate journal: everything <= lsn is now in the checkpoint
+    // rotate journal: entries <= lsn are now in the checkpoint
     if (this.journalFd >= 0) fs.closeSync(this.journalFd);
-    for (const f of fs.readdirSync(this.journalDir)) fs.unlinkSync(path.join(this.journalDir, f));
+    this.journalFd = -1;
     this.openJournal();
+    const activeFile = `${this.journalSeq}.journal`;
+    for (const f of fs.readdirSync(this.journalDir)) {
+      if (f === activeFile) continue;
+      this.retireJournalFile(f);
+    }
     this.entriesSinceCheckpoint = 0;
     // keep only the newest checkpoint
     const ckpts = fs.readdirSync(this.checkpointsDir).filter((f) => /^state-\d+\.json$/.test(f));
     ckpts.sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
     for (const f of ckpts.slice(0, -1)) fs.unlinkSync(path.join(this.checkpointsDir, f));
+  }
+
+  /**
+   * A journal file becomes garbage once nothing in it can help reboot or
+   * archiving. With retention set, a file is kept while it still holds an entry
+   * above the archive floor (or above the checkpoint, which is the same here).
+   * Without retention every entry is checkpointed, so files are always dropped.
+   */
+  private retireJournalFile(file: string): void {
+    if (this.journalRetentionFromLsn !== null) {
+      const p = path.join(this.journalDir, file);
+      const lines = fs.readFileSync(p, "utf8").trim().split("\n");
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const e = JSON.parse(line) as JournalEntry;
+          if (e.lsn > this.journalRetentionFromLsn!) return; // still owed to the archive
+        } catch {
+          /* torn tail: a crash record that was never acknowledged */
+        }
+      }
+    }
+    fs.rmSync(path.join(this.journalDir, file), { force: true });
+  }
+
+  // ------------------------------------------------------- journal retention
+
+  private loadJournalFloor(): void {
+    if (!fs.existsSync(this.journalFloorFile)) return;
+    try {
+      const j = JSON.parse(fs.readFileSync(this.journalFloorFile, "utf8"));
+      if (typeof j.retainFromLsn === "number") this.journalRetentionFromLsn = j.retainFromLsn;
+    } catch {
+      /* unreadable floor file: treat as no retention (safe: no archive recorded complete) */
+    }
+  }
+
+  /**
+   * Persist the archive retention floor. Checkpoints keep every journal entry
+   * with lsn > floor, so the unarchived tail survives journal consolidation and
+   * a SIGKILL and can be backfilled after restart.
+   */
+  setJournalRetentionFloor(lsn: number | null): void {
+    if (lsn === this.journalRetentionFromLsn) return;
+    this.journalRetentionFromLsn = lsn;
+    if (lsn === null) {
+      fs.rmSync(this.journalFloorFile, { force: true });
+      this.retentionPins.clear();
+    } else {
+      writeFileAtomic(this.journalFloorFile, JSON.stringify({ retainFromLsn: lsn }));
+      this.refreshRetentionPins();
+    }
+  }
+
+  get journalRetentionFrom(): number | null {
+    return this.journalRetentionFromLsn;
+  }
+
+  /** Recompute which chunk payloads the unarchived journal still needs. */
+  refreshRetentionPins(): void {
+    const pins = new Set<string>();
+    if (this.journalRetentionFromLsn !== null) {
+      const floor = this.journalRetentionFromLsn;
+      const files = fs.existsSync(this.journalDir) ? fs.readdirSync(this.journalDir).filter((f) => f.endsWith(".journal")) : [];
+      for (const f of files) {
+        for (const line of fs.readFileSync(path.join(this.journalDir, f), "utf8").trim().split("\n")) {
+          if (!line.trim()) continue;
+          try {
+            const e = JSON.parse(line) as JournalEntry;
+            if (e.lsn > floor) for (const c of entryChunks(e)) {
+              pins.add(c.hash);
+              this.chunk(c.hash, c.size); // keep metadata so checkpoint/read still see it
+            }
+          } catch {
+            /* torn tail */
+          }
+        }
+      }
+    }
+    this.retentionPins = pins;
+  }
+
+  /**
+   * Return the journal entries with lsn > `floor` that are still held by the
+   * source store (durable copies), oldest first. Used by the archive writer.
+   */
+  readJournalSince(floor: number): JournalEntry[] {
+    const out: JournalEntry[] = [];
+    const files = fs.existsSync(this.journalDir) ? fs.readdirSync(this.journalDir).filter((f) => f.endsWith(".journal")) : [];
+    for (const f of files) {
+      for (const line of fs.readFileSync(path.join(this.journalDir, f), "utf8").trim().split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const e = JSON.parse(line) as JournalEntry;
+          if (e.lsn > floor) out.push(e);
+        } catch {
+          /* torn tail */
+        }
+      }
+    }
+    out.sort((a, b) => a.lsn - b.lsn);
+    return out;
+  }
+
+  /** Register an observer of committed journal entries (called synchronously on append). */
+  onAppend(cb: (e: JournalEntry) => void): void {
+    this.appendListeners.push(cb);
   }
 
   // ------------------------------------------------------------- journal
@@ -245,104 +323,26 @@ export class Store {
     fs.writeSync(this.journalFd, JSON.stringify(e) + "\n");
     fs.fsyncSync(this.journalFd); // durability: ack only after the record hits disk
     this.apply(e);
+    if (this.journalRetentionFromLsn !== null) for (const c of entryChunks(e)) {
+      this.retentionPins.add(c.hash);
+      this.chunk(c.hash, c.size);
+    }
+    for (const cb of this.appendListeners) {
+      try {
+        cb(e);
+      } catch {
+        /* an observer must never break a committed mutation */
+      }
+    }
     if (++this.entriesSinceCheckpoint >= JOURNAL_CHECKPOINT_INTERVAL) this.checkpoint();
   }
 
   private apply(e: JournalEntry): void {
-    switch (e.type) {
-      case "upload_init":
-        if (!this.uploads.has(e.uploadId)) {
-          this.uploads.set(e.uploadId, { uploadId: e.uploadId, name: e.name, state: "active", createdLsn: e.lsn, parts: new Map() });
-        }
-        break;
-      case "part_confirmed": {
-        const u = this.uploads.get(e.uploadId);
-        if (u && u.state === "active" && !u.parts.has(e.part.partNumber)) {
-          u.parts.set(e.part.partNumber, e.part);
-          this.chunk(e.part.hash, e.part.size).refs++;
-        }
-        break;
-      }
-      case "upload_committed": {
-        const u = this.uploads.get(e.uploadId);
-        if (u && u.state === "active") {
-          u.state = "committed";
-          u.receipt = e.receipt;
-          for (const p of u.parts.values()) this.chunk(p.hash).refs--; // upload releases
-          u.parts.clear();
-        }
-        const v: VersionRec = { ...e.version, deleted: false };
-        if (!this.versions.has(v.versionId)) {
-          this.versions.set(v.versionId, v);
-          for (const c of v.chunks) this.chunk(c.hash, c.size).refs++;
-        }
-        this.names.set(e.name, v.versionId);
-        const m = /-v(\d+)-[0-9a-f]{6}$/.exec(v.versionId);
-        if (m) this.nameSeq.set(e.name, Math.max(this.nameSeq.get(e.name) ?? 0, Number(m[1])));
-        break;
-      }
-      case "upload_aborted": {
-        const u = this.uploads.get(e.uploadId);
-        if (u && u.state === "active") {
-          u.state = "aborted";
-          for (const p of u.parts.values()) this.chunk(p.hash).refs--;
-          u.parts.clear();
-        }
-        break;
-      }
-      case "version_deleted": {
-        const v = this.versions.get(e.versionId);
-        if (v && !v.deleted) {
-          v.deleted = true;
-          for (const c of v.chunks) this.chunk(c.hash).refs--;
-        }
-        if (this.names.get(e.name) === e.versionId) this.names.delete(e.name);
-        break;
-      }
-      case "object_deleted": {
-        for (const v of this.versions.values()) {
-          if (v.name === e.name && !v.deleted) {
-            v.deleted = true;
-            for (const c of v.chunks) this.chunk(c.hash).refs--;
-          }
-        }
-        this.names.delete(e.name);
-        break;
-      }
-      case "chunk_freed":
-        this.chunks.delete(e.hash);
-        break;
-      case "backup_created":
-        this.backups.set(e.backup.backupId, { ...e.backup });
-        for (const h of e.backup.pinnedChunks) this.chunk(h).pins++;
-        break;
-      case "backup_state": {
-        const b = this.backups.get(e.backupId);
-        if (b) {
-          b.state = e.state;
-          // Terminal states release the snapshot pins (journaled, so the release
-          // itself survives restarts and cannot leak pins).
-          if ((e.state === "completed" || e.state === "deleted") && b.pinnedChunks.length > 0) {
-            for (const h of b.pinnedChunks) {
-              const m = this.chunks.get(h);
-              if (m) m.pins = Math.max(0, m.pins - 1);
-            }
-            b.pinnedChunks = [];
-          }
-        }
-        break;
-      }
-    }
+    applyEntry(this as unknown as ReplayState, e);
   }
 
   private chunk(hash: string, size = 0): ChunkMeta {
-    let c = this.chunks.get(hash);
-    if (!c) {
-      c = { hash, size, refs: 0, pins: 0, readers: 0 };
-      this.chunks.set(hash, c);
-    }
-    if (size && !c.size) c.size = size;
-    return c;
+    return chunkOf(this as unknown as ReplayState, hash, size);
   }
 
   // ------------------------------------------------------------- chunk IO
@@ -552,11 +552,11 @@ export class Store {
     return toDelete.map((v) => v.versionId);
   }
 
-  /** Free every chunk with no references, no backup pins and no active readers. */
+  /** Free every chunk with no references, no backup pins, no archive retention and no active readers. */
   reclaim(): string[] {
     const freed: string[] = [];
     for (const c of [...this.chunks.values()]) {
-      if (c.refs <= 0 && c.pins <= 0 && c.readers <= 0) {
+      if (c.refs <= 0 && c.pins <= 0 && c.readers <= 0 && !this.retentionPins.has(c.hash)) {
         this.append({ lsn: 0, type: "chunk_freed", hash: c.hash });
         const p = this.chunkPath(c.hash);
         try {
@@ -572,12 +572,13 @@ export class Store {
 
   /** Remove chunk files that no metadata references (crash leftovers). */
   private sweepOrphanChunks(): void {
+    const keep = (h: string) => this.chunks.has(h) || this.retentionPins.has(h);
     for (const sub of fs.readdirSync(this.chunksDir)) {
       if (sub === "tmp") continue;
       const dir = path.join(this.chunksDir, sub);
       if (!fs.statSync(dir).isDirectory()) continue;
       for (const f of fs.readdirSync(dir)) {
-        if (!this.chunks.has(f)) fs.unlinkSync(path.join(dir, f));
+        if (!keep(f)) fs.unlinkSync(path.join(dir, f));
       }
     }
     const tmp = path.join(this.chunksDir, "tmp");
